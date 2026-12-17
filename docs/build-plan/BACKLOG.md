@@ -173,3 +173,19 @@ Two passes (Codex, local). Findings and reasoning in `docs/SECURITY-REVIEW.md`; 
 - [x] T12.16 Remove the cross-file capabilities global, report the deployed Apps Script version through `profile`, and regress the editor-call fallback (`apps-script/Api.js`, `apps-script/GmailAdapter.js`, `apps-script/Setup.js`, `tests/appsscript-endpoint.test.ts`)
 - [ ] T12.13 Confirm on the live deployment that Gmail's compose view shows a Bcc set on an API-created draft (the assumption behind S20.2's severity)
 - [ ] T12.14 Re-run the z.ai pass once that account has balance (same blocker as T10.22)
+
+## E13 Finishing drafts the owner started in Gmail (2026-12-17, v0.5.0)
+
+Sam could see Jason's half-written reply in a thread (get_thread) but list_drafts returned nothing and preview_draft said "Draft not found". Root cause: T12.5 made getDraft answer "Draft not found" for every draft without a gmail-send ownership record, and listDrafts read only the first page of 100 and skipped unowned ones. Regressions in `tests/human-drafts-endpoint.test.ts`, `tests/human-draft.test.ts`, `tests/human-draft-client.test.ts`.
+
+- [x] T13.1 Drafts resolved across every page of Drafts.list, by draft id or by the draft's message id (`apps-script/GmailAdapter.js`)
+- [x] T13.2 Coded errors that tell nonexistent, restricted, conflicting, disabled and permission failures apart; locale-proof classification of Gmail errors (`apps-script/GmailAdapter.js`)
+- [x] T13.3 The owner's drafts readable with an explicit `includeUnowned`, listed only per thread; drafts reported with `origin` (gmail-send, human, human-edited) (`apps-script/GmailAdapter.js`, `src/appsscript/client.ts`, `src/mcp/server.ts`)
+- [x] T13.4 Ownership records hold the last message id written, so a draft edited in Gmail after gmail-send created it is protected from ordinary update, redraft and delete (`apps-script/GmailAdapter.js`, `apps-script/Drafting.js`)
+- [x] T13.5 `expectedMessageId` precondition on ordinary updates (`src/drafting.ts`)
+- [x] T13.6 Guarded in-place edit of the owner's draft: editor switch `setAllowHumanDraftEdit`, `getDraftRaw` digest as precondition, Bcc and other headers carried over only unchanged, never made deletable (`apps-script/GmailAdapter.js`, `apps-script/Setup.js`)
+- [x] T13.7 `revise_human_draft` MCP tool: replaces only the typed part of the MIME, keeps headers, quote, attachments and an existing signature, adds a signature at most once, backs up the exact source, verifies after saving, audit log (`src/human-draft.ts`, `src/mcp/server.ts`)
+- [x] T13.8 Drafts no longer labelled SENT (the label was inferred from the sender) (`apps-script/GmailAdapter.js`)
+- [x] T13.9 `diagnoseDraft` read-only action: Gmail lookup result, ownership record, property-store size (`apps-script/GmailAdapter.js`)
+- [ ] T13.10 Deploy 0.5.0 to the live Apps Script project (new version on the existing deployment), run `setAllowHumanDraftEdit(true)`, and verify against the live mailbox with controlled test drafts
+- [ ] T13.11 Find out why an agent-created draft (r9012572184965105532, 2026-12-17) lost its ownership record within hours; `diagnoseDraft` after deploy

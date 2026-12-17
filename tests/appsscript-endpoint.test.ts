@@ -104,6 +104,7 @@ function makeContext(files: string[] = FILES): Ctx {
     PropertiesService: { getScriptProperties: () => store(props), getUserProperties: () => store(userProps) },
     Session: { getEffectiveUser: () => ({ getEmail: () => ME }), getScriptTimeZone: () => 'America/New_York' },
     CalendarApp: { getDefaultCalendar: () => ({ getTimeZone: () => 'America/Cancun' }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => (sandbox as { __lockBusy?: boolean }).__lockBusy !== true, releaseLock: () => {} }) },
     Logger: { log: () => {} },
     Utilities: {
       // Unique per call, the way Apps Script's own does, so minting two tokens
@@ -139,7 +140,8 @@ function makeContext(files: string[] = FILES): Ctx {
           },
         },
         Drafts: {
-          create: () => ({ id: 'rNEW' }),
+          // Gmail returns the new draft's message too; the ownership record keeps its id.
+          create: () => ({ id: 'rNEW', message: { id: 'msg1', threadId: 'thr1' } }),
           update: (_r: unknown, _u: string, id: string) => ({ id }),
           list: () => ({ drafts: Object.keys(drafts).filter((k) => !drafts[k].deleted).map((k) => drafts[k]) }),
           get: (_u: string, id: string) => {
@@ -486,11 +488,17 @@ describe('Apps Script endpoint', () => {
       expect(post(ctx, { token, action: 'getThread', threadId: 'thr1' }).ok).toBe(true);
     });
 
-    it('R6: listDrafts and getDraft expose only drafts this API created', () => {
+    it('R6: listDrafts and getDraft expose only drafts this API created unless the owner\'s draft is asked for', () => {
       const before = post(ctx, { token, action: 'listDrafts' });
       expect(before.ok).toBe(true);
       expect(before.result.map((d: { id: string }) => d.id)).not.toContain('rHUMAN');
-      expect(post(ctx, { token, action: 'getDraft', draftId: 'rHUMAN' }).error).toBe('Draft not found: rHUMAN');
+      // 0.5.0: a distinct, explicit refusal instead of a misleading "not found".
+      expect(post(ctx, { token, action: 'getDraft', draftId: 'rHUMAN' }).error).toMatch(/^\[restricted\] Draft rHUMAN exists but it was written in Gmail/);
+      // Even with includeUnowned the whole mailbox is never enumerated.
+      const wide = post(ctx, { token, action: 'listDrafts', includeUnowned: true });
+      expect(wide.result.map((d: { id: string }) => d.id)).not.toContain('rHUMAN');
+      const scoped = post(ctx, { token, action: 'listDrafts', threadId: 'thr1', includeUnowned: true });
+      expect(scoped.result.map((d: { id: string }) => d.id)).toContain('rHUMAN');
 
       const created = post(ctx, { token, action: 'createDraft', raw: 'Subject: hi\r\nTo: a@b.com\r\n\r\nbody' });
       expect(created.ok).toBe(true);

@@ -178,4 +178,11 @@ export interface Draft {
   /** Full RFC 822 source. */
   raw?: string;
   updatedAt: Date;
+  /**
+   * Who wrote it, when the backend tracks that: gmail-send (unchanged since it
+   * wrote it), human (written in Gmail), or human-edited (gmail-send wrote it,
+   * then someone changed it in Gmail).
+   */
+  origin?: 'gmail-send' | 'human' | 'human-edited' | 'unverified';
+  humanEdited?: boolean;
 }

@@ -18,7 +18,7 @@ Every token is minted with a fixed set of capabilities. A request must satisfy *
 
 | Capability | Actions it permits |
 |---|---|
-| `read` | profile, listThreads, getThread, getMessage, listSignatures, listDrafts, getDraft |
+| `read` | profile, listThreads, getThread, getMessage, listSignatures, listDrafts, getDraft, getDraftRaw, diagnoseDraft |
 | `draft` | createDraft, updateDraft, deleteDraft, draftReply, draftNew, draftForward, redraft |
 | `send` | sendDraft (also needs the global send switch) |
 | `settings` | saveSignature (also needs the global settings switch) |
@@ -42,7 +42,7 @@ A refused capability names the capability required for the action without listin
 This token cannot sendDraft. That action needs the "send" capability.
 ```
 
-`profile` reports the calling token's own view: `tokenLabel`, `capabilities`, `canSend` and `canWriteSettings`, the last two already combining the capability with the global switch. It also returns `deploymentVersion`, which identifies the `Api` revision serving the configured `/exec` URL. The MCP server uses `canSend` to decide whether to advertise a send tool at all.
+`profile` reports the calling token's own view: `tokenLabel`, `capabilities`, `canSend`, `canWriteSettings` and `canEditHumanDrafts`, the last three already combining the capability with the global switch. It also returns `deploymentVersion`, which identifies the `Api` revision serving the configured `/exec` URL. The MCP server uses `canSend` to decide whether to advertise a send tool at all.
 
 ## Capability switches
 
@@ -52,6 +52,7 @@ Three things a stolen token should not be able to do are off by default and can 
 |---|---|---|---|
 | `GMAIL_SEND_ALLOW_SEND` | `setAllowSend(true)` | off | the `sendDraft` action |
 | `GMAIL_SEND_ALLOW_SETTINGS_WRITE` | `setAllowSettingsWrite(true)` | off | the `saveSignature` action, which changes every message the owner types by hand |
+| `GMAIL_SEND_ALLOW_HUMAN_DRAFT_EDIT` | `setAllowHumanDraftEdit(true)` | off | `updateDraft` with `humanDraft: true`: editing a draft the owner wrote, or one gmail-send wrote that the owner has since edited in Gmail. Even when on, each edit needs `expectedSha256` equal to the digest of the draft's current source, and may not add any header (Bcc included) the draft does not already carry |
 | `GMAIL_SEND_QUERY_SCOPE` | `setSearchScope('-in:spam -in:trash newer_than:180d')` | empty | Gmail search terms combined into every search, and also checked on reads by thread or message id. `-in:spam`, `-in:trash` and `newer_than:` are enforced on an id read; other operators narrow searching only |
 
 Two further limits apply regardless of any switch. `deleteDraft` refuses any draft this API did not create, because Gmail's deletion bypasses Trash and cannot be undone. And `createDraft` / `updateDraft` refuse a raw message containing any header outside the set the renderer produces, so holding the token does not confer arbitrary control over a draft's headers. `restoreSignature()` in the editor puts back the signature that the last `saveSignature` replaced.
@@ -81,21 +82,35 @@ No action accepts `bcc` or `addBcc`, and `Bcc` is refused in a raw message. See 
 | `getMessage` | `messageId` | `Message` |
 | `listSignatures` | | `[{id, name, html, sendAsEmail, displayName?, isDefault, source:"gmail"}]` |
 | `saveSignature` | `sendAsEmail?`, `html` | the saved signature. Gated; refuses an empty value; stashes the previous one |
-| `listDrafts` | `threadId?` | `[{id, threadId?, message, updatedAt, meta?}]` |
-| `getDraft` | `draftId` | one draft |
+| `listDrafts` | `threadId?`, `includeUnowned?` | `[{id, threadId?, messageId, message, updatedAt, origin, humanEdited, meta?}]`. All pages of the mailbox's drafts are searched. Without `includeUnowned` only drafts gmail-send created and nobody has edited since. `includeUnowned` adds the owner's drafts, and only together with `threadId` |
+| `getDraft` | `draftId` (draft id or the draft's message id), `includeUnowned?` | one draft. The owner's draft without `includeUnowned` is `[restricted]` |
+| `getDraftRaw` | `draftId`, `includeUnowned?` | `{id, messageId, threadId, rawB64, sha256, size, origin, humanEdited}`: the exact source Gmail holds, base64url, and its SHA-256 |
+| `diagnoseDraft` | `draftId` | `{gmail:{found, kind?, error?, id?, messageId?, threadId?}, ownershipRecord, propertyStore:{draftRecords, approxBytes, limitBytes}}` |
 | `createDraft` | `raw` (RFC 822 source), `threadId?` | the created draft. Headers outside the renderer's own set are refused |
-| `updateDraft` | `draftId`, `raw`, `threadId?` | the updated draft, same header restriction |
-| `deleteDraft` | `draftId` | `{deleted}`. Only drafts this API created |
+| `updateDraft` | `draftId`, `raw` or `rawB64`, `threadId?`, `expectedMessageId?`, `humanDraft?`, `expectedSha256?` | the updated draft, same header restriction. Ordinary updates only for drafts gmail-send created and nobody edited since; `expectedMessageId` turns a concurrent save into `[conflict]`. `humanDraft: true` edits the owner's draft: needs the switch above and `expectedSha256` from `getDraftRaw`; `rawB64` carries bytes that are not UTF-8 text (kept attachments) |
+| `deleteDraft` | `draftId` | `{deleted}`. Only drafts this API created and nobody has edited since; never an owner's draft, even after an edit through this API |
 | `sendDraft` | `draftId` | the sent `Message`. Gated |
 
 ## Errors
+
+Draft errors start with a code so a caller can act on it without parsing prose:
+
+- `[not_found]`: Gmail does not know this draft id or message id. It was sent or deleted, or Gmail gave it a new id after an edit; `listDrafts` by thread finds the current one.
+- `[restricted]`: the draft exists but is the owner's (written in Gmail, or edited there after gmail-send created it). Read it with `includeUnowned`; edit it only through `humanDraft`.
+- `[conflict]`: the draft changed after the caller read it. Nothing was overwritten.
+- `[disabled]`: editing the owner's drafts is switched off on this deployment.
+- `[permission]`: Gmail refused the call (scope or account).
+- `[gmail_error]`: anything else from Gmail, passed through.
+
+Other errors:
+
 
 - `Unauthorized`: `doPost` received the request, but the token is missing, wrong, revoked, not a string, or absent from this Apps Script project's registry. The JSON response confirms application-level authentication ran. Token registration and revocation take effect through Script Properties without a deployment.
 - `Unknown action`: the name is not one of the actions above. Inherited property names such as `constructor` land here too.
 - `Bad request`: the body was not a JSON object.
 - `Sending is disabled on this deployment...`: run `setAllowSend(true)` in the editor.
 - `Writing Gmail settings is disabled on this deployment...`: run `setAllowSettingsWrite(true)` in the editor.
-- `Refusing to delete draft X: gmail-send did not create it...`
+- `[restricted] Refusing to delete draft X: gmail-send did not create it...`
 - `Header not permitted in a raw draft: x-whatever`
 - `<name> is not defined`, including `CAPABILITIES is not defined`: the Apps Script project probably contains files from different revisions, or the `/exec` deployment still serves an older revision. Replace all five code files from one checkout and deploy a new version.
 - Any Gmail error text from Apps Script is passed through in `error` and also written to the script's logs.

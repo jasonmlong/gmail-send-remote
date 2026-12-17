@@ -214,6 +214,16 @@ function setAllowSend(flag) {
  * Allow or forbid writing the Gmail signature over the API. Off by default,
  * because that write changes every message you type by hand afterwards.
  */
+/**
+ * Allow the agent to edit drafts you wrote in Gmail, when you ask it to. Even
+ * then, every edit needs the exact digest of the draft it read (so your later
+ * typing is never overwritten), keeps your recipients, Bcc, attachments and
+ * quoted text, and is backed up first by the client. Off by default.
+ */
+function setAllowHumanDraftEdit(flag) {
+  PropertiesService.getScriptProperties().setProperty('GMAIL_SEND_ALLOW_HUMAN_DRAFT_EDIT', flag ? '1' : '0');
+  Logger.log('Editing drafts written in Gmail is now ' + (flag ? 'ENABLED (guarded: digest match required)' : 'disabled'));
+}
 function setAllowSettingsWrite(flag) {
   PropertiesService.getScriptProperties().setProperty('GMAIL_SEND_ALLOW_SETTINGS_WRITE', flag ? '1' : '0');
   Logger.log('saveSignature is now ' + (flag ? 'ENABLED for tokens holding "settings"' : 'disabled for every token'));

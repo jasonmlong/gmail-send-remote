@@ -166,6 +166,17 @@ export class DraftingService {
   async updateDraft(draftId: string, patch: DraftUpdateRequest): Promise<Draft> {
     const existing = await this.provider.getDraft(draftId);
     const prev = existing.rendered;
+    if (existing.origin === 'human' || existing.origin === 'human-edited' || existing.origin === 'unverified') {
+      const why =
+        existing.origin === 'human'
+          ? 'was written in Gmail'
+          : existing.origin === 'human-edited'
+            ? 'has been edited in Gmail since gmail-send created it'
+            : 'was created before gmail-send 0.5.0, so an edit in Gmail since cannot be ruled out';
+      throw new Error(
+        `[restricted] Draft ${draftId} ${why}. update_draft never overwrites that. If the owner asked you to finish or rewrite this draft, use revise_human_draft.`,
+      );
+    }
     if (!prev) {
       // Either this draft was never rendered here, or it has since changed in
       // Gmail and the cached render no longer describes it. Re-rendering from
@@ -194,7 +205,14 @@ export class DraftingService {
       rendered = composeForward(original, { body, bodyBlocks, to: patch.to ?? prev.to, cc: patch.cc ?? prev.cc, bcc: patch.bcc ?? prev.bcc }, opts);
     }
     if (patch.subject && prev.mode !== 'new') rendered.subject = patch.subject;
-    return this.provider.updateDraft(draftId, this.toDraftInput(rendered, opts.timeZone));
+    // The message id read above is the precondition: if the draft was saved in
+    // Gmail in between, the backend refuses instead of overwriting that edit.
+    return this.provider.updateDraft(draftId, this.toDraftInput(rendered, opts.timeZone), { expectedMessageId: existing.message.id });
+  }
+
+  /** Where the signature goes, for paths that edit an existing draft. */
+  get signaturePlacement(): SignaturePlacement {
+    return this.opts.signaturePlacement ?? 'after-quote';
   }
 
   async send(draftId: string): Promise<Message> {

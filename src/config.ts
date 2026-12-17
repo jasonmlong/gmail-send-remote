@@ -16,6 +16,14 @@ export interface AppConfig {
   styleConfigPath: string;
   styleGuidePath?: string;
   allowSend: boolean;
+  /**
+   * Register revise_human_draft, so the agent can finish a draft the owner
+   * wrote in Gmail when the owner asks. The Apps Script deployment has its own
+   * switch too (setAllowHumanDraftEdit); both must be on.
+   */
+  allowHumanDraftEdit: boolean;
+  /** Where the exact source of every human draft is saved before it is edited. */
+  draftBackupDir: string;
   /** Undefined means "use the provider's timezone (Google Calendar), else America/New_York". */
   timeZone?: string;
   signaturePlacement: SignaturePlacement;
@@ -62,6 +70,8 @@ export function loadConfig(rootDir = projectRoot()): AppConfig {
     styleConfigPath: r(env.GMAIL_SEND_STYLE_CONFIG ?? 'config/style.json'),
     styleGuidePath: env.GMAIL_SEND_STYLE_GUIDE ? r(env.GMAIL_SEND_STYLE_GUIDE) : undefined,
     allowSend: env.GMAIL_SEND_ALLOW_SEND === '1',
+    allowHumanDraftEdit: env.GMAIL_SEND_ALLOW_HUMAN_DRAFT_EDIT === '1',
+    draftBackupDir: r(env.GMAIL_SEND_DRAFT_BACKUP_DIR ?? '.gmail-sim/draft-backups'),
     timeZone: env.GMAIL_SEND_TIMEZONE || undefined,
     signaturePlacement: env.GMAIL_SEND_SIGNATURE_PLACEMENT === 'before-quote' ? 'before-quote' : 'after-quote',
     amPmSeparator: env.GMAIL_SEND_AMPM_SEPARATOR === 'space' ? ' ' : ' ',

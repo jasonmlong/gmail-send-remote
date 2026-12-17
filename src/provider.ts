@@ -44,6 +44,45 @@ export interface Profile {
 
 export type ProviderKind = 'sim' | 'gmail' | 'appsscript';
 
+/** Opt in to drafts the owner wrote. Never the default. */
+export interface DraftAccess {
+  includeUnowned?: boolean;
+}
+
+/** Preconditions for an update: refuse if the draft moved on since it was read. */
+export interface DraftGuard {
+  expectedMessageId?: string;
+}
+
+export type DraftOrigin = 'gmail-send' | 'human' | 'human-edited' | 'unverified';
+
+/** A draft's exact source as Gmail stores it. */
+export interface RawDraft {
+  id: string;
+  messageId?: string;
+  threadId?: string;
+  /** RFC 822 source, base64url. */
+  rawB64: string;
+  /** SHA-256 of the decoded source: the precondition for editing it. */
+  sha256: string;
+  size?: number;
+  origin: DraftOrigin;
+  humanEdited?: boolean;
+}
+
+/**
+ * Backends that can edit a draft the owner wrote, in place. Kept separate from
+ * MailProvider so a backend without the guarded path simply lacks the tool.
+ */
+export interface HumanDraftCapable {
+  getDraftRaw(draftId: string, access?: DraftAccess): Promise<RawDraft>;
+  updateDraftRaw(draftId: string, input: { rawB64: string; threadId?: string; expectedSha256: string; expectedMessageId?: string }): Promise<Draft>;
+}
+
+export function isHumanDraftCapable(p: unknown): p is HumanDraftCapable {
+  return !!p && typeof (p as HumanDraftCapable).getDraftRaw === 'function' && typeof (p as HumanDraftCapable).updateDraftRaw === 'function';
+}
+
 /**
  * The one interface every backend implements: the offline simulator, the
  * direct Gmail API adapter, and the Apps Script web-app client. Everything
@@ -58,10 +97,10 @@ export interface MailProvider {
   getMessage(messageId: string): Promise<Message>;
   listSignatures(): Promise<Signature[]>;
   saveSignature(sig: Signature): Promise<Signature>;
-  listDrafts(threadId?: string): Promise<Draft[]>;
-  getDraft(draftId: string): Promise<Draft>;
+  listDrafts(threadId?: string, access?: DraftAccess): Promise<Draft[]>;
+  getDraft(draftId: string, access?: DraftAccess): Promise<Draft>;
   createDraft(input: DraftInput): Promise<Draft>;
-  updateDraft(draftId: string, input: DraftInput): Promise<Draft>;
+  updateDraft(draftId: string, input: DraftInput, guard?: DraftGuard): Promise<Draft>;
   deleteDraft(draftId: string): Promise<void>;
   sendDraft(draftId: string): Promise<Message>;
 }

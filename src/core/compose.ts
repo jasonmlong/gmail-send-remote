@@ -31,7 +31,7 @@ export function signatureText(sig: Signature): string {
 }
 
 /** Signature block for a new message (Gmail marks these with data-smartmail). */
-function signatureBlockNew(sig: Signature): string {
+export function signatureBlockNew(sig: Signature): string {
   return `${GMAIL_SIGNATURE_PREFIX}<div dir="ltr" class="gmail_signature" data-smartmail="gmail_signature">${sig.html}</div>`;
 }
 
@@ -39,13 +39,13 @@ function signatureBlockNew(sig: Signature): string {
  * Signature block placed under the quote. Observed: replies carry no
  * data-smartmail attribute on this div, forwards do.
  */
-function signatureBlockAfterQuote(sig: Signature, smartmail: boolean): string {
+export function signatureBlockAfterQuote(sig: Signature, smartmail: boolean): string {
   const attr = smartmail ? ' data-smartmail="gmail_signature"' : '';
   return `<div><br clear="all"></div><div><br></div>${GMAIL_SIGNATURE_PREFIX}<div dir="ltr" class="gmail_signature"${attr}>${sig.html}</div>`;
 }
 
 /** Signature block inserted above the quote (Gmail setting "insert signature before quoted text"). */
-function signatureBlockBeforeQuote(sig: Signature): string {
+export function signatureBlockBeforeQuote(sig: Signature): string {
   return `<div><br></div><div><div dir="ltr" class="gmail_signature" data-smartmail="gmail_signature">${sig.html}</div></div>`;
 }
 

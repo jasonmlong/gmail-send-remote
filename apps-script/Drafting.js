@@ -86,6 +86,9 @@ function store_(rendered, ctx, existingDraftId, extraMeta) {
   if (metaBytes > 8500) throw new Error('Formatted draft metadata is too large for Apps Script. Shorten the body.');
   var raw = GmailSendCore.buildMime(rendered, { date: new Date(), timeZone: ctx.timeZone });
   var draft = existingDraftId ? updateDraftFromRaw_(existingDraftId, raw, rendered.threadId) : createDraftFromRaw_(raw, rendered.threadId);
+  // Keep the message id just written: it is how a later edit in Gmail is told
+  // apart from this render, and losing it would let a redraft overwrite one.
+  meta.lastMessageId = draft.messageId;
   saveMeta_(draft.id, meta);
   return summarize_(draft, rendered);
 }

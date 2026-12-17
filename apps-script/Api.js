@@ -26,7 +26,7 @@
 // it cannot send even if someone later arms sending for the primary token.
 // ==========================================
 
-var GMAIL_SEND_VERSION = '0.4.1';
+var GMAIL_SEND_VERSION = '0.5.0';
 
 function profileForRequest_(auth) {
   var profile = getProfile_(auth);
@@ -96,12 +96,24 @@ var ACTIONS = {
   getThread: { cap: 'read', fn: function (r) { return getThread_(r.threadId); } },
   getMessage: { cap: 'read', fn: function (r) { return getMessage_(r.messageId); } },
   listSignatures: { cap: 'read', fn: function () { return listSignatures_(); } },
-  listDrafts: { cap: 'read', fn: function (r) { return listDrafts_(r.threadId); } },
-  getDraft: { cap: 'read', fn: function (r) { return getDraft_(r.draftId); } },
+  listDrafts: { cap: 'read', fn: function (r) { return listDrafts_(r.threadId, r.includeUnowned === true); } },
+  getDraft: { cap: 'read', fn: function (r) { return getDraft_(r.draftId, r.includeUnowned === true); } },
+  getDraftRaw: { cap: 'read', fn: function (r) { return getDraftRaw_(r.draftId, r.includeUnowned === true); } },
+  diagnoseDraft: { cap: 'read', fn: function (r) { return diagnoseDraft_(r.draftId); } },
 
   // ---- write: drafts only ----
   createDraft: { cap: 'draft', fn: function (r) { return createDraftFromRaw_(r.raw, r.threadId); } },
-  updateDraft: { cap: 'draft', fn: function (r) { return updateDraftFromRaw_(r.draftId, r.raw, r.threadId); } },
+  updateDraft: {
+    cap: 'draft',
+    fn: function (r) {
+      return updateDraftFromRaw_(r.draftId, r.raw, r.threadId, {
+        rawB64: r.rawB64,
+        expectedMessageId: r.expectedMessageId,
+        humanDraft: r.humanDraft === true,
+        expectedSha256: r.expectedSha256,
+      });
+    },
+  },
   deleteDraft: { cap: 'draft', fn: function (r) { return deleteOwnDraft_(r.draftId); } },
 
   // ---- high-level: the script renders the Gmail-identical draft itself ----

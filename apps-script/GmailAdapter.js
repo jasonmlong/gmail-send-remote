@@ -9,6 +9,15 @@ function allowSend_() {
   return PropertiesService.getScriptProperties().getProperty('GMAIL_SEND_ALLOW_SEND') === '1';
 }
 
+/**
+ * Editing a draft the owner wrote by hand. Off by default and only switchable
+ * from the editor (setAllowHumanDraftEdit), never over the wire, so a leaked
+ * read+draft token alone cannot overwrite personal drafts.
+ */
+function allowHumanDraftEdit_() {
+  return PropertiesService.getScriptProperties().getProperty('GMAIL_SEND_ALLOW_HUMAN_DRAFT_EDIT') === '1';
+}
+
 /** Writing the Gmail signature changes every message the owner types by hand, so it is gated too. */
 function allowSettingsWrite_() {
   return PropertiesService.getScriptProperties().getProperty('GMAIL_SEND_ALLOW_SETTINGS_WRITE') === '1';
@@ -55,6 +64,7 @@ function getProfile_(auth) {
     // What this caller can actually do, once both gates are applied.
     canSend: caps.indexOf('send') !== -1 && allowSend_(),
     canWriteSettings: caps.indexOf('settings') !== -1 && allowSettingsWrite_(),
+    canEditHumanDrafts: caps.indexOf('draft') !== -1 && allowHumanDraftEdit_(),
   };
 }
 
@@ -145,8 +155,11 @@ function toCoreMessage_(m) {
   var labels = [];
   if (m.isInInbox()) labels.push('INBOX');
   if (m.isUnread()) labels.push('UNREAD');
-  if (m.isDraft()) labels.push('DRAFT');
-  if (isMe_(from)) labels.push('SENT');
+  // SENT is inferred from the sender, so it must not be applied to a draft:
+  // an unsent draft labelled DRAFT and SENT read as already delivered.
+  var isDraft = m.isDraft();
+  if (isDraft) labels.push('DRAFT');
+  else if (isMe_(from)) labels.push('SENT');
   var attachments = m.getAttachments().map(function (a) {
     return { filename: a.getName(), mimeType: a.getContentType(), size: a.getSize() };
   });
@@ -267,49 +280,299 @@ function lastMessage_(threadId) {
  * here needs. The draft's message is then fetched by id through GmailApp,
  * which gmail.readonly covers, so there is still only one message converter
  * to keep faithful to Gmail's output.
+ *
+ * Ownership. Every draft this API writes gets a record in User Properties
+ * holding the Gmail message id it last wrote. That gives three kinds of draft:
+ *   gmail-send     created here and unchanged since (safe to update)
+ *   human          written by the owner in Gmail (no record)
+ *   human-edited   created here, then changed in Gmail: the message id moved
+ *                  on, because Gmail replaces the message on every save
+ * Only the first may be updated by an ordinary update. The other two are
+ * readable on request, and editable only through the guarded human-draft path.
+ *
+ * Errors carry a bracketed code so a caller can tell them apart:
+ *   [not_found] [restricted] [conflict] [permission] [disabled] [gmail_error]
  */
+
+var MAX_DRAFT_PAGES = 20; // 20 x 500 = 10,000 drafts
+
+/** What kind of failure a Gmail Advanced Service exception is. Locale-proof: the codes are in the message. */
+function gmailErrorKind_(e) {
+  var s = String((e && e.message) || e);
+  if (/\b404\b|not ?found|requested entity was not found|no encontrado|invalid id/i.test(s)) return 'not_found';
+  if (/\b403\b|insufficient|permission|forbidden|not authorized|unauthori[sz]ed/i.test(s)) return 'permission';
+  return 'other';
+}
+
+function draftError_(code, text) {
+  return new Error('[' + code + '] ' + text);
+}
+
+function ownershipOf_(resource, meta) {
+  var currentMessageId = resource && resource.message && resource.message.id;
+  if (!meta) return { origin: 'human', humanEdited: false };
+  if (meta.origin === 'human') return { origin: 'human', humanEdited: false, adopted: true };
+  // A record from before 0.5.0 has no baseline, so an edit made in Gmail since
+  // cannot be ruled out. It is not treated as ours: readable, not overwritable.
+  if (!meta.lastMessageId) return { origin: 'unverified', humanEdited: false };
+  var edited = !!(currentMessageId && meta.lastMessageId !== currentMessageId);
+  return { origin: edited ? 'human-edited' : 'gmail-send', humanEdited: edited };
+}
+
+/** One writer at a time, so two API calls cannot both pass the same precondition. */
+function withDraftLock_(fn) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw draftError_('conflict', 'Another draft change is in progress. Try again in a moment.');
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+var ENVELOPE_ADDRESS_FIELDS = ['from', 'to', 'cc', 'bcc', 'reply-to'];
+var ENVELOPE_TEXT_FIELDS = ['subject', 'in-reply-to', 'references'];
+
+/**
+ * Editing the owner's draft may change what they typed, never who it goes to,
+ * what it is called, or which conversation it answers. Enforced here, not
+ * only in the client, so a direct caller holding the token cannot re-address
+ * the owner's draft either.
+ */
+function assertSameEnvelope_(newHeaders, existingHeaders) {
+  var norm = function (v) { return v === null ? '' : String(v).replace(/\s+/g, ' ').trim(); };
+  for (var i = 0; i < ENVELOPE_ADDRESS_FIELDS.length; i++) {
+    var f = ENVELOPE_ADDRESS_FIELDS[i];
+    if (addressSet_(headerField_(newHeaders, f)) !== addressSet_(headerField_(existingHeaders, f))) {
+      throw draftError_('restricted', 'Editing the owner\'s draft cannot change its ' + f + ' header.');
+    }
+  }
+  for (var j = 0; j < ENVELOPE_TEXT_FIELDS.length; j++) {
+    var g = ENVELOPE_TEXT_FIELDS[j];
+    if (norm(headerField_(newHeaders, g)) !== norm(headerField_(existingHeaders, g))) {
+      throw draftError_('restricted', 'Editing the owner\'s draft cannot change its ' + g + ' header.');
+    }
+  }
+}
+
 function draftToWire_(resource) {
   var meta = loadMeta_(resource.id);
   var messageId = resource.message && resource.message.id;
   var m = messageId ? GmailApp.getMessageById(messageId) : null;
-  if (!m) throw new Error('Draft has no message yet: ' + resource.id);
+  if (!m) throw draftError_('not_found', 'Draft has no readable message yet: ' + resource.id);
   var msg = toCoreMessage_(m);
-  return { id: resource.id, threadId: msg.threadId || (meta && meta.threadId) || undefined, message: msg, updatedAt: msg.date, meta: meta || undefined };
+  var own = ownershipOf_(resource, meta);
+  return {
+    id: resource.id,
+    threadId: msg.threadId || (resource.message && resource.message.threadId) || (meta && meta.threadId) || undefined,
+    messageId: messageId,
+    message: msg,
+    updatedAt: msg.date,
+    origin: own.origin,
+    humanEdited: own.humanEdited,
+    // Only drafts gmail-send wrote and nobody has touched since count as ours.
+    meta: own.origin === 'gmail-send' ? meta : undefined,
+  };
 }
 
 /**
- * Only drafts this API created. A half-written personal draft is often more
- * sensitive than sent mail, and the search scope never applied to drafts at
- * all, so enumeration here was a way around it.
+ * Every draft in the mailbox as {id, message: {id, threadId}}, across all
+ * pages. The old code read one page of 100, so any draft past the hundredth
+ * was invisible, and a mailbox with many staged drafts reaches that quickly.
+ * Listing is cheap: no message bodies are fetched here.
  */
-function listDrafts_(threadId) {
+function allDraftRefs_() {
   var out = [];
-  var res = Gmail.Users.Drafts.list('me', { maxResults: 100 });
-  var drafts = (res && res.drafts) || [];
-  for (var i = 0; i < drafts.length; i++) {
-    if (!loadMeta_(drafts[i].id)) continue;
+  var pageToken;
+  for (var page = 0; page < MAX_DRAFT_PAGES; page++) {
+    var opts = { maxResults: 500 };
+    if (pageToken) opts.pageToken = pageToken;
+    var res;
     try {
-      var w = draftToWire_(drafts[i]);
-      if (!threadId || w.threadId === threadId) out.push(w);
+      res = Gmail.Users.Drafts.list('me', opts);
     } catch (e) {
-      /* a draft with no message yet */
+      if (gmailErrorKind_(e) === 'permission') throw draftError_('permission', 'Gmail refused to list drafts: ' + String(e.message || e));
+      throw draftError_('gmail_error', 'Listing drafts failed: ' + String(e.message || e));
+    }
+    var drafts = (res && res.drafts) || [];
+    for (var i = 0; i < drafts.length; i++) out.push(drafts[i]);
+    pageToken = res && res.nextPageToken;
+    if (!pageToken) break;
+  }
+  return out;
+}
+
+/**
+ * Resolve a draft from a draft id ("r123..." or "r-123...") or from the id of
+ * the draft's message, which is what get_thread shows. Returns the resource.
+ */
+function findDraft_(ref) {
+  if (typeof ref !== 'string' || !ref) throw draftError_('not_found', 'A draftId is required');
+  try {
+    var direct = Gmail.Users.Drafts.get('me', ref, { format: 'minimal' });
+    if (direct && direct.id) return direct;
+  } catch (e) {
+    var kind = gmailErrorKind_(e);
+    if (kind === 'permission') throw draftError_('permission', 'Gmail refused access to draft ' + ref + ': ' + String(e.message || e));
+    if (kind !== 'not_found') throw draftError_('gmail_error', 'Reading draft ' + ref + ' failed: ' + String(e.message || e));
+  }
+  var refs = allDraftRefs_();
+  for (var i = 0; i < refs.length; i++) {
+    if (refs[i].id === ref || (refs[i].message && refs[i].message.id === ref)) return refs[i];
+  }
+  throw draftError_('not_found', 'Draft not found: ' + ref + '. It may have been sent or deleted, or Gmail gave it a new id after an edit. Use list_drafts with the threadId to find the current one.');
+}
+
+function restrictedError_(resource, own) {
+  var why = own.origin === 'human-edited'
+    ? 'it was created by gmail-send but has since been edited in Gmail'
+    : own.origin === 'unverified'
+      ? 'it was created by gmail-send before 0.5.0, so an edit in Gmail since then cannot be ruled out'
+      : 'it was written in Gmail, not by gmail-send';
+  return draftError_('restricted', 'Draft ' + resource.id + ' exists but ' + why + '. Read it with includeUnowned only when the owner asked you to work on this draft.');
+}
+
+/**
+ * Drafts for one conversation, or every draft this API owns. Drafts the owner
+ * wrote are included only with includeUnowned AND a threadId: a half-written
+ * personal draft is often more sensitive than sent mail, so the whole mailbox
+ * is never enumerated that way.
+ */
+function listDrafts_(threadId, includeUnowned) {
+  var wantUnowned = !!includeUnowned && !!threadId;
+  var refs = allDraftRefs_();
+  var out = [];
+  for (var i = 0; i < refs.length; i++) {
+    var ref = refs[i];
+    if (threadId && (!ref.message || ref.message.threadId !== threadId)) continue;
+    var meta = loadMeta_(ref.id);
+    var own = ownershipOf_(ref, meta);
+    // Drafts gmail-send created stay listed even after an edit in Gmail, so a
+    // review sees them and does not write a duplicate; only the owner's own
+    // drafts need the opt-in.
+    if (own.origin === 'human' && !wantUnowned) continue;
+    try {
+      out.push(draftToWire_(ref));
+    } catch (e) {
+      /* a draft whose message cannot be read yet */
     }
   }
   return out;
 }
 
-function getDraft_(draftId) {
-  // Same message for an unknown id and for someone else's draft, so this is
-  // not an oracle for what exists in the mailbox.
-  if (!loadMeta_(draftId)) throw new Error('Draft not found: ' + draftId);
-  var resource;
-  try {
-    resource = Gmail.Users.Drafts.get('me', draftId);
-  } catch (e) {
-    throw new Error('Draft not found: ' + draftId);
-  }
-  if (!resource) throw new Error('Draft not found: ' + draftId);
+function getDraft_(draftRef, includeUnowned) {
+  var resource = findDraft_(draftRef);
+  var own = ownershipOf_(resource, loadMeta_(resource.id));
+  if (own.origin === 'human' && !includeUnowned) throw restrictedError_(resource, own);
   return draftToWire_(resource);
+}
+
+// ---- raw bytes ----------------------------------------------------------------
+
+/** The Advanced Service returns `raw` as bytes or as base64url depending on version; accept both. */
+function rawBytes_(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (typeof raw === 'string') return Utilities.base64DecodeWebSafe(raw);
+  return raw;
+}
+
+function bytesToBinaryString_(bytes, limit) {
+  var n = limit === undefined ? bytes.length : Math.min(limit, bytes.length);
+  var s = '';
+  for (var i = 0; i < n; i++) s += String.fromCharCode(bytes[i] & 0xff);
+  return s;
+}
+
+function sha256Hex_(bytes) {
+  var d = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes);
+  var out = '';
+  for (var i = 0; i < d.length; i++) out += ('0' + (d[i] & 0xff).toString(16)).slice(-2);
+  return out;
+}
+
+/** The header block of a raw message, as a binary string. */
+function headerSection_(binary) {
+  var m = /\r?\n\r?\n/.exec(binary);
+  return m ? binary.slice(0, m.index) : binary;
+}
+
+function headerField_(headers, name) {
+  var lines = headers.split(/\r?\n/);
+  var found = null;
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    var idx = line.indexOf(':');
+    if (idx > 0 && !/^[ \t]/.test(line) && line.slice(0, idx).trim().toLowerCase() === name) {
+      found = line.slice(idx + 1);
+      while (i + 1 < lines.length && /^[ \t]/.test(lines[i + 1])) found += ' ' + lines[++i].trim();
+      return found.trim();
+    }
+  }
+  return null;
+}
+
+function addressSet_(value) {
+  if (!value) return '';
+  return GmailSendCore.parseAddressList(value).map(function (a) { return String(a.email || '').toLowerCase(); }).filter(Boolean).sort().join(',');
+}
+
+/**
+ * The exact source of a draft, base64url, with its SHA-256. The digest is the
+ * concurrency token for editing it: an update must name the digest of what is
+ * in Gmail at that moment, so a draft the owner changed in between is refused
+ * rather than overwritten.
+ */
+function getDraftRaw_(draftRef, includeUnowned) {
+  var ref = findDraft_(draftRef);
+  var full;
+  try {
+    full = Gmail.Users.Drafts.get('me', ref.id, { format: 'raw' });
+  } catch (e) {
+    var kind = gmailErrorKind_(e);
+    throw draftError_(kind === 'other' ? 'gmail_error' : kind, 'Reading draft ' + ref.id + ' failed: ' + String(e.message || e));
+  }
+  var meta = loadMeta_(ref.id);
+  var own = ownershipOf_(full, meta);
+  if (own.origin === 'human' && !includeUnowned) throw restrictedError_(full, own);
+  var bytes = rawBytes_(full.message && full.message.raw);
+  return {
+    id: full.id,
+    messageId: full.message && full.message.id,
+    threadId: full.message && full.message.threadId,
+    rawB64: Utilities.base64EncodeWebSafe(bytes),
+    sha256: sha256Hex_(bytes),
+    size: bytes.length,
+    origin: own.origin,
+    humanEdited: own.humanEdited,
+  };
+}
+
+/**
+ * Read-only health check for one draft: does Gmail know it, is there an
+ * ownership record, and how full is the property store that holds those
+ * records. Exists because a draft that "was not found" can mean four
+ * different things and the old error hid which.
+ */
+function diagnoseDraft_(draftRef) {
+  var out = { ref: draftRef };
+  try {
+    var r = Gmail.Users.Drafts.get('me', draftRef, { format: 'minimal' });
+    out.gmail = { found: true, id: r.id, messageId: r.message && r.message.id, threadId: r.message && r.message.threadId };
+  } catch (e) {
+    out.gmail = { found: false, kind: gmailErrorKind_(e), error: String((e && e.message) || e).slice(0, 300) };
+  }
+  var meta = loadMeta_(out.gmail.id || draftRef);
+  out.ownershipRecord = meta ? { origin: meta.origin || 'gmail-send', lastMessageId: meta.lastMessageId || null, mode: meta.mode || null } : null;
+  var all = PropertiesService.getUserProperties().getProperties();
+  var count = 0;
+  var bytes = 0;
+  for (var k in all) {
+    if (!Object.prototype.hasOwnProperty.call(all, k)) continue;
+    bytes += k.length + String(all[k]).length;
+    if (k.indexOf('gmail-send:draft:') === 0) count++;
+  }
+  out.propertyStore = { draftRecords: count, approxBytes: bytes, limitBytes: 500 * 1024 };
+  return out;
 }
 
 function rawToWebSafe_(raw) {
@@ -330,6 +593,8 @@ var ALLOWED_RAW_HEADERS = {
   // when a human later sends it, and hides it from the visible copy, which
   // makes it the one header that turns "stage a draft for review" into silent
   // delivery to a third party. This deployment has no legitimate use for it.
+  // The one exception is editing the owner's own draft, where a Bcc the owner
+  // typed is carried over unchanged (see assertSafeRaw_).
   'reply-to': true,
   'in-reply-to': true,
   references: true,
@@ -337,7 +602,15 @@ var ALLOWED_RAW_HEADERS = {
   'message-id': true,
 };
 
-function assertSafeRaw_(raw) {
+/**
+ * @param {string} raw header text is all that is inspected
+ * @param {string} [existingHeaders] when editing the owner's draft, that
+ *   draft's current header block. A header outside the allowlist is then
+ *   accepted only if the same header with the same value is already there,
+ *   and Bcc only if it names exactly the same addresses: carrying the owner's
+ *   own headers over is allowed, introducing new ones is not.
+ */
+function assertSafeRaw_(raw, existingHeaders) {
   if (typeof raw !== 'string' || !raw) throw new Error('raw is required');
   var lines = raw.split(/\r?\n\r?\n/)[0].split(/\r?\n/);
   for (var i = 0; i < lines.length; i++) {
@@ -346,9 +619,14 @@ function assertSafeRaw_(raw) {
     var idx = line.indexOf(':');
     if (idx < 1) throw new Error('Malformed header line in raw message');
     var name = line.slice(0, idx).trim().toLowerCase();
-    if (!Object.prototype.hasOwnProperty.call(ALLOWED_RAW_HEADERS, name)) {
-      throw new Error('Header not permitted in a raw draft: ' + name);
+    if (Object.prototype.hasOwnProperty.call(ALLOWED_RAW_HEADERS, name)) continue;
+    if (existingHeaders !== undefined) {
+      var mine = headerField_(raw.split(/\r?\n\r?\n/)[0], name);
+      var theirs = headerField_(existingHeaders, name);
+      if (name === 'bcc' && theirs !== null && addressSet_(mine) === addressSet_(theirs)) continue;
+      if (name !== 'bcc' && theirs !== null && mine === theirs) continue;
     }
+    throw new Error('Header not permitted in a raw draft: ' + name);
   }
   return raw;
 }
@@ -358,46 +636,130 @@ function createDraftFromRaw_(raw, threadId) {
   var resource = { message: { raw: rawToWebSafe_(assertSafeRaw_(raw)) } };
   if (threadId) resource.message.threadId = threadId;
   var created = Gmail.Users.Drafts.create(resource, 'me');
-  // Mark it as ours so it can later be updated or deleted through this API.
-  if (!loadMeta_(created.id)) saveMeta_(created.id, { mode: 'raw', threadId: threadId });
+  // Mark it as ours so it can later be updated or deleted through this API,
+  // and remember which message we wrote, so a later edit in Gmail shows.
+  var msgId = created.message && created.message.id;
+  saveMeta_(created.id, { mode: 'raw', threadId: threadId, lastMessageId: msgId });
   return getDraft_(created.id);
 }
 
 /**
- * Updates a draft, but only one this API created.
+ * Updates a draft.
  *
- * An update replaces the draft's entire message, so without this check an
- * agent could overwrite a draft the owner typed by hand. Worse, the metadata
- * that used to be written here afterwards was exactly what deleteOwnDraft_
- * accepts as proof of ownership, so updating laundered the draft into
- * something the same token could then permanently delete.
+ * An update replaces the draft's entire message. An ordinary update is
+ * therefore allowed only for a draft this API created and nobody has edited
+ * since; otherwise it could overwrite words the owner typed. Ownership records
+ * are never minted for someone else's draft here, because deleteOwnDraft_
+ * accepts that record as proof, and updating used to launder a hand-written
+ * draft into a deletable one.
+ *
+ * @param {Object} [opts]
+ * @param {string} [opts.rawB64] the new source as base64url, used instead of
+ *   `raw` when the message carries bytes that are not UTF-8 text (attachments
+ *   kept from the owner's draft).
+ * @param {string} [opts.expectedMessageId] refuse unless the draft still holds
+ *   this message: Gmail replaces the message on every save, so a mismatch
+ *   means someone edited it after the caller read it.
+ * @param {boolean} [opts.humanDraft] the caller means to edit a draft the owner
+ *   wrote, or one the owner has edited. Needs the editor switch and
+ *   expectedSha256.
+ * @param {string} [opts.expectedSha256] digest of the exact source the caller
+ *   read with getDraftRaw. Required with humanDraft.
  */
-function updateDraftFromRaw_(draftId, raw, threadId) {
-  if (!loadMeta_(draftId)) {
-    throw new Error('Refusing to update draft ' + draftId + ': gmail-send did not create it. Edit it in Gmail if that is what you meant.');
+function updateDraftFromRaw_(draftId, raw, threadId, opts) {
+  return withDraftLock_(function () {
+    return updateDraftLocked_(draftId, raw, threadId, opts || {});
+  });
+}
+
+function updateDraftLocked_(draftId, raw, threadId, opts) {
+  var current = findDraft_(draftId);
+  var id = current.id;
+  var meta = loadMeta_(id);
+  var own = ownershipOf_(current, meta);
+  var currentMessageId = current.message && current.message.id;
+
+  if (opts.expectedMessageId && opts.expectedMessageId !== currentMessageId) {
+    throw draftError_('conflict', 'Draft ' + id + ' changed after you read it (it now holds message ' + currentMessageId + '). Read it again before editing.');
   }
-  var resource = { message: { raw: rawToWebSafe_(assertSafeRaw_(raw)) } };
-  if (threadId) resource.message.threadId = threadId;
-  var updated = Gmail.Users.Drafts.update(resource, 'me', draftId);
-  var id = updated.id || draftId;
-  // Gmail can hand back a new id for the same draft; carry the ownership
-  // record across rather than minting one for an id we have never seen.
-  if (id !== draftId && !loadMeta_(id)) saveMeta_(id, loadMeta_(draftId));
-  return getDraft_(id);
+
+  var existingHeaders;
+  if (own.origin !== 'gmail-send') {
+    if (!opts.humanDraft) {
+      if (own.origin === 'human-edited') {
+        throw draftError_('restricted', 'Refusing to update draft ' + id + ': it was edited in Gmail after gmail-send created it, and an update would overwrite those edits.');
+      }
+      if (own.origin === 'unverified') {
+        throw draftError_('restricted', 'Refusing to update draft ' + id + ': it was created before gmail-send 0.5.0 recorded what it wrote, so an edit made in Gmail since cannot be ruled out.');
+      }
+      throw draftError_('restricted', 'Refusing to update draft ' + id + ': gmail-send did not create it. Edit it in Gmail if that is what you meant.');
+    }
+    if (!allowHumanDraftEdit_()) {
+      throw draftError_('disabled', 'Editing drafts the owner wrote is disabled on this deployment. Run setAllowHumanDraftEdit(true) in the editor to enable it.');
+    }
+    if (typeof opts.expectedSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(opts.expectedSha256)) {
+      throw draftError_('conflict', 'expectedSha256 is required to edit a draft the owner wrote. Read it with getDraftRaw first.');
+    }
+    var full = Gmail.Users.Drafts.get('me', id, { format: 'raw' });
+    var bytes = rawBytes_(full.message && full.message.raw);
+    if (sha256Hex_(bytes) !== opts.expectedSha256) {
+      throw draftError_('conflict', 'Draft ' + id + ' changed after you read it. Read it again before editing; nothing was overwritten.');
+    }
+    existingHeaders = headerSection_(bytesToBinaryString_(bytes, 64 * 1024));
+  }
+
+  var resource;
+  if (opts.rawB64) {
+    if (typeof opts.rawB64 !== 'string') throw new Error('rawB64 must be a string');
+    var newBytes = Utilities.base64DecodeWebSafe(opts.rawB64);
+    var newHeaders = headerSection_(bytesToBinaryString_(newBytes, 64 * 1024));
+    assertSafeRaw_(newHeaders + '\r\n\r\n', existingHeaders);
+    if (existingHeaders !== undefined) assertSameEnvelope_(newHeaders, existingHeaders);
+    resource = { message: { raw: Utilities.base64EncodeWebSafe(newBytes) } };
+  } else {
+    resource = { message: { raw: rawToWebSafe_(assertSafeRaw_(raw, existingHeaders)) } };
+    if (existingHeaders !== undefined) assertSameEnvelope_(headerSection_(raw), existingHeaders);
+  }
+  var keepThread = threadId || (current.message && current.message.threadId);
+  if (keepThread) resource.message.threadId = keepThread;
+
+  var updated = Gmail.Users.Drafts.update(resource, 'me', id);
+  var newId = updated.id || id;
+  var newMessageId = updated.message && updated.message.id;
+  var record;
+  if (own.origin === 'gmail-send') {
+    record = meta || { mode: 'raw', threadId: keepThread };
+  } else {
+    // Remember that this one is the owner's, so it can be found and checked
+    // again, but never treated as ours: deletion stays refused.
+    record = { mode: 'raw', origin: 'human', threadId: keepThread, adoptedAt: new Date().toISOString() };
+  }
+  record.lastMessageId = newMessageId || record.lastMessageId;
+  saveMeta_(newId, record);
+  if (newId !== id) clearMeta_(id);
+  return getDraft_(newId, own.origin !== 'gmail-send');
 }
 
 /**
- * Deletes a draft, but only one this API created. Gmail's delete bypasses
- * Trash and cannot be undone, and the agent can enumerate every draft in the
- * mailbox, including half-written personal ones it had no part in.
+ * Deletes a draft, but only one this API created and nobody has edited since.
+ * Gmail's delete bypasses Trash and cannot be undone, and the agent can
+ * enumerate drafts, including half-written personal ones it had no part in.
  */
 function deleteOwnDraft_(draftId) {
-  if (!loadMeta_(draftId)) {
-    throw new Error('Refusing to delete draft ' + draftId + ': gmail-send did not create it. Delete it in Gmail if that is what you meant.');
+  return withDraftLock_(function () {
+    return deleteOwnDraftLocked_(draftId);
+  });
+}
+
+function deleteOwnDraftLocked_(draftId) {
+  var current = findDraft_(draftId);
+  var own = ownershipOf_(current, loadMeta_(current.id));
+  if (own.origin !== 'gmail-send') {
+    throw draftError_('restricted', 'Refusing to delete draft ' + current.id + ': gmail-send did not create it' + (own.origin === 'human-edited' ? ', or it has been edited in Gmail since' : own.origin === 'unverified' ? ', or cannot prove it was not edited in Gmail since (created before 0.5.0)' : '') + '. Delete it in Gmail if that is what you meant.');
   }
-  Gmail.Users.Drafts.remove('me', draftId);
-  clearMeta_(draftId);
-  return { deleted: draftId };
+  Gmail.Users.Drafts.remove('me', current.id);
+  clearMeta_(current.id);
+  return { deleted: current.id };
 }
 
 function sendDraft_(draftId) {
