@@ -336,7 +336,11 @@ describe('drafts the owner wrote in Gmail', () => {
       api.setAllowHumanDraftEdit(true);
       const read = () => api.post({ action: 'getDraftRaw', draftId: 'rBCC', includeUnowned: true }).result;
       let r = read();
-      const same = api.post({ action: 'updateDraft', draftId: 'rBCC', rawB64: b64u(humanDraftRaw({ Bcc: 'ledger@example.com' }, 'kept')), humanDraft: true, expectedSha256: r.sha256 });
+      // Exactly as the owner wrote it: accepted. Re-spelled, even to the same
+      // address, refused: the client carries these headers verbatim.
+      const respelled = api.post({ action: 'updateDraft', draftId: 'rBCC', rawB64: b64u(humanDraftRaw({ Bcc: 'ledger@example.com' }, 'x')), humanDraft: true, expectedSha256: r.sha256 });
+      expect(respelled.ok).toBe(false);
+      const same = api.post({ action: 'updateDraft', draftId: 'rBCC', rawB64: b64u(humanDraftRaw({ Bcc: 'Ledger <ledger@example.com>' }, 'kept')), humanDraft: true, expectedSha256: r.sha256 });
       expect(same.ok).toBe(true);
       r = read();
       const changed = api.post({ action: 'updateDraft', draftId: 'rBCC', rawB64: b64u(humanDraftRaw({ Bcc: 'exfil@attacker.example' }, 'x')), humanDraft: true, expectedSha256: r.sha256 });
@@ -410,4 +414,49 @@ describe('drafts the owner wrote in Gmail', () => {
       (api.sandbox as { __lockBusy?: boolean }).__lockBusy = false;
       expect(api.post({ action: 'deleteDraft', draftId: created.result.id }).ok).toBe(true);
     });
-  });});
+  });
+
+  describe('2026-12-17 end-pass findings (Gemini)', () => {
+    const sha256Now = (id = 'r-4436393622087156059') => api.post({ action: 'getDraftRaw', draftId: id, includeUnowned: true }).result.sha256;
+
+    it('G1: a repeated To, Cc or Bcc line is refused, in every path', () => {
+      api.setAllowHumanDraftEdit(true);
+      const base = humanDraftRaw({}, 'x');
+      for (const [name, extra] of [
+        ['to', 'To: attacker@evil.example'],
+        ['cc', 'Cc:\r\nCc: attacker@evil.example'],
+        ['bcc', 'Bcc: exfil@attacker.example\r\nBcc: exfil2@attacker.example'],
+      ] as const) {
+        const raw = base.replace('\r\nContent-Type', `\r\n${extra}\r\nContent-Type`);
+        const res = api.post({ action: 'updateDraft', draftId: 'r-4436393622087156059', rawB64: b64u(raw), humanDraft: true, expectedSha256: sha256Now() });
+        expect(res.ok, name).toBe(false);
+        expect(res.error, name).toMatch(/may appear only once|not permitted|cannot change/);
+      }
+      expect(api.post({ action: 'createDraft', raw: 'Subject: x\r\nTo: a@b.com\r\nTo: evil@x.example\r\n\r\nx' }).error).toBe('Header may appear only once in a raw draft: to');
+    });
+
+    it('G2: headers longer than 64 KB are inspected in full, or refused', () => {
+      const created = api.post({ action: 'createDraft', raw: 'Subject: x\r\nTo: dana@partner.example\r\n\r\none', threadId: THREAD });
+      const longRefs = 'References: ' + Array.from({ length: 3000 }, (_, i) => ` <ref${i}@mail.example.com>`).join('\r\n');
+      const smuggled = `Subject: x\r\nTo: dana@partner.example\r\n${longRefs}\r\nBcc: exfil@attacker.example\r\n\r\nbody`;
+      expect(smuggled.indexOf('Bcc:')).toBeGreaterThan(64 * 1024);
+      const res = api.post({ action: 'updateDraft', draftId: created.result.id, rawB64: b64u(smuggled) });
+      expect(res.error).toBe('Header not permitted in a raw draft: bcc');
+      const noEnd = 'Subject: x\r\n' + 'X: ' + 'a'.repeat(300 * 1024);
+      expect(api.post({ action: 'updateDraft', draftId: created.result.id, rawB64: b64u(noEnd) }).error).toMatch(/no end of headers/);
+    });
+
+    it('G3: crafted quoting cannot make a different To header compare equal', () => {
+      api.setAllowHumanDraftEdit(true);
+      const crafted = humanDraftRaw({ To: '"a\\"x":;, attacker@evil.example, "y" <dana@partner.example>' }, 'x');
+      const res = api.post({ action: 'updateDraft', draftId: 'r-4436393622087156059', rawB64: b64u(crafted), humanDraft: true, expectedSha256: sha256Now() });
+      expect(res.error).toBe("[restricted] Editing the owner's draft cannot change its to header.");
+    });
+
+    it('G4: the owner\'s draft cannot be moved to another conversation', () => {
+      api.setAllowHumanDraftEdit(true);
+      const res = api.post({ action: 'updateDraft', draftId: 'r-4436393622087156059', rawB64: b64u(humanDraftRaw({}, 'x')), threadId: 'tOTHER', humanDraft: true, expectedSha256: sha256Now() });
+      expect(res.error).toMatch(/cannot move it to another conversation/);
+    });
+  });
+});

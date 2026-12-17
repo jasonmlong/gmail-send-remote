@@ -277,3 +277,68 @@ describe('2026-12-17 review findings (MIME)', () => {
     expect(out.html).toContain('Stefan Bucur<br>JHMG');
   });
 });
+
+describe('2026-12-17 end-pass findings (Gemini, MIME)', () => {
+  const sigNone = { signature: null, placement: 'after-quote' as const };
+
+  it('G5: an HTML-only draft keeps every header, and verification reads its HTML', async () => {
+    const htmlOnly = `${HEADERS}Content-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${quotedPrintable(`<div dir="ltr">Hey,</div><br>${QUOTE}`)}\r\n`;
+    const out = reviseRawDraft(htmlOnly, { body: 'Hey Stefan,\n\nOk.' }, sigNone);
+    expect(fingerprint(out.raw).headers).toEqual(fingerprint(htmlOnly).headers);
+    expect(out.raw.startsWith(HEADERS.trimEnd())).toBe(true);
+    expect(htmlOf(out.raw)).toContain(QUOTE);
+    const p = new FakeHumanProvider(htmlOnly);
+    const res = await reviseHumanDraft(p, { draftId: p.id, body: 'Hey Stefan,\n\nOk.', request: 'Jason: finish it', signature: null, placement: 'after-quote', backupDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gs-')) });
+    expect(res.verification.problems).toEqual([]);
+  });
+
+  it('G6: a draft that starts straight with the quote gets a fresh typed div in front', () => {
+    const html = `${QUOTE}\r\n`;
+    const out = spliceGmailHtml(html, '<div>Hey Stefan,</div>', sigNone);
+    expect(out.html).toBe(`<div dir="ltr"><div>Hey Stefan,</div></div><br>${QUOTE}\r\n`);
+  });
+
+  it('G7: old typed text nested beside the signature leaves the plain text as well', () => {
+    const html = `<div dir="ltr"><div>Old first</div><div>Old second<div><br></div><span class="gmail_signature_prefix">-- </span><br><div dir="ltr" class="gmail_signature">${SIG.html}</div></div></div>\r\n`;
+    const text = 'Old first\nOld second\n\n-- \nJason Long\nCEO Tangent Solutions\n';
+    const raw = `${HEADERS}Content-Type: multipart/alternative; boundary="000000000000abcdef012345"\r\n\r\n${alt(html, text)}\r\n`;
+    const out = reviseRawDraft(raw, { body: 'New text' }, { signature: SIG, placement: 'after-quote' });
+    expect(htmlOf(out.raw)).not.toContain('Old');
+    expect(textOf(out.raw)).toBe('New text\n\n-- \nJason Long\nCEO Tangent Solutions\n');
+  });
+
+  it('G8: sibling typed divs before the quote are all replaced', () => {
+    const html = `<div>First</div><div>Second</div><br>${QUOTE}\r\n`;
+    const text = `First\nSecond\n\n${QUOTE_TEXT}`;
+    const raw = `${HEADERS}Content-Type: multipart/alternative; boundary="000000000000abcdef012345"\r\n\r\n${alt(html, text)}\r\n`;
+    const out = reviseRawDraft(raw, { body: 'Hey Stefan,\n\nNew.' }, sigNone);
+    expect(htmlOf(out.raw)).not.toMatch(/First|Second/);
+    expect(htmlOf(out.raw)).toContain(QUOTE);
+    expect(textOf(out.raw)).not.toMatch(/First|Second/);
+    expect(textOf(out.raw)).toContain('wrote:\n\n> Hey Jason and Michelle,');
+  });
+
+  it('G9: a plain-text forward is history, so it is refused rather than wiped', () => {
+    const plain = `From: Jason Long <owner@example.com>\r\nTo: dana@partner.example\r\nSubject: Fwd: x\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\nHey Dana,\r\n\r\n---------- Forwarded message ---------\r\nFrom: Alice <alice@example.com>\r\n\r\nOriginal body\r\n`;
+    expect(() => reviseRawDraft(plain, { body: 'Hey Dana,\n\nSee below.' }, sigNone)).toThrow(/^\[unsupported\]/);
+  });
+
+  it('G10: a boundary that prefixes another boundary does not split the inner part', () => {
+    const inner = `Content-Type: multipart/alternative; boundary="----=_Part_10"\r\n\r\n------=_Part_10\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\nHey\r\n------=_Part_10\r\nContent-Type: text/html; charset="UTF-8"\r\n\r\n<div dir="ltr">Hey</div>\r\n------=_Part_10--`;
+    const raw = `${HEADERS}Content-Type: multipart/mixed; boundary="----=_Part_1"\r\n\r\n------=_Part_1\r\n${inner}\r\n------=_Part_1\r\nContent-Type: application/pdf; name="a.pdf"\r\nContent-Disposition: attachment; filename="a.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n------=_Part_1--\r\n`;
+    const root = parseMime(raw);
+    expect(root.children).toHaveLength(2);
+    expect(root.children[0].children).toHaveLength(2);
+    const out = reviseRawDraft(raw, { body: 'Hello' }, sigNone);
+    expect(fingerprint(out.raw).attachments).toEqual(fingerprint(raw).attachments);
+    expect(htmlOf(out.raw)).toContain('Hello');
+  });
+
+  it('G11: a bold typed line leaves no stray emphasis mark in the plain text', () => {
+    const html = `<div dir="ltr"><b>Hey Stefan,</b></div><br>${QUOTE}\r\n`;
+    const text = `*Hey Stefan,*\n\n${QUOTE_TEXT}`;
+    const raw = `${HEADERS}Content-Type: multipart/alternative; boundary="000000000000abcdef012345"\r\n\r\n${alt(html, text)}\r\n`;
+    const out = reviseRawDraft(raw, { body: 'Hey Stefan,\n\nOk.' }, sigNone);
+    expect(textOf(out.raw)).toMatch(/^Hey Stefan,\n\nOk\.\n\nOn Mon/);
+  });
+});

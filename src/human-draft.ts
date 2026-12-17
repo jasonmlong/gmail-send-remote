@@ -83,7 +83,8 @@ export function parseMime(src: string, start = 0, end = src.length): MimePart {
   const delim = '--' + boundary;
   const marks: number[] = [];
   for (let i = src.indexOf(delim, bodyStart); i >= 0 && i < end; i = src.indexOf(delim, i + delim.length)) {
-    if (i === bodyStart || src[i - 1] === '\n') marks.push(i);
+    const after = src.slice(i + delim.length, i + delim.length + 80);
+    if ((i === bodyStart || src[i - 1] === '\n') && /^(?:--)?[ \t]*(?:\r?\n|$)/.test(after)) marks.push(i);
   }
   for (let k = 0; k < marks.length; k++) {
     const m = marks[k];
@@ -252,7 +253,10 @@ export function spliceGmailHtml(oldHtml: string, newBodyHtml: string, opts: Spli
   if (sig && !hasQuote) bodyInside += `<div><br></div>${signatureBlockNew(sig)}`;
   else if (sig && opts.placement === 'before-quote') bodyInside += signatureBlockBeforeQuote(sig);
 
-  const outer = /^\s*<div\b[^>]*>/i.exec(html);
+  const outerMatch = /^\s*<div\b[^>]*>/i.exec(html);
+  // A draft can start straight with the quote or signature; that div is not
+  // a typed wrapper and must not be reopened around the new body.
+  const outer = outerMatch && outerMatch.index + outerMatch[0].length <= cut ? outerMatch : null;
   let out: string;
   let oldTypedHtml: string;
   if (!outer) {
@@ -277,11 +281,19 @@ export function spliceGmailHtml(oldHtml: string, newBodyHtml: string, opts: Spli
       }
     }
     const head = html.slice(0, outerEnd);
-    if (closeIdx >= 0) {
+    const between = closeIdx >= 0 ? html.slice(closeIdx + 6, cut) : '';
+    if (closeIdx >= 0 && between.length === spacer(between).length) {
       oldTypedHtml = html.slice(outerEnd, closeIdx);
       out = head + bodyInside + html.slice(closeIdx);
+    } else if (closeIdx >= 0) {
+      // More typed blocks follow the first one (Gmail mobile writes sibling
+      // divs): all of them up to the marker are what the person typed.
+      oldTypedHtml = html.slice(outer.index, cut);
+      out = `<div dir="ltr">${bodyInside}</div>` + spacer(between) + html.slice(cut);
     } else {
-      oldTypedHtml = html.slice(outerEnd, open.length ? open[0].start : cut);
+      // Everything before the marker is typed, including text inside the
+      // tags that also enclose the signature.
+      oldTypedHtml = html.slice(outerEnd, cut);
       out = head + bodyInside;
       let prev = outerEnd;
       for (const a of open) {
@@ -326,7 +338,10 @@ export function typedTextEnd(oldText: string, typedText: string): number | null 
     else break;
   }
   while (j < want.length && IGNORABLE.test(want[j])) j++;
-  if (j === want.length) return i;
+  if (j === want.length) {
+    while (i < oldText.length && (oldText[i] === '*' || oldText[i] === '_')) i++;
+    return i;
+  }
   let idx: number | null = null;
   for (const re of FALLBACK_TAIL) {
     const m = re.exec(oldText);
@@ -378,7 +393,17 @@ export interface RevisedRaw {
   keptTailText: string;
 }
 
-const PLAIN_HISTORY = /(^|\n)>|(^|\n)-- ?\n/;
+/** A single-part message's headers minus Content-Type and Content-Transfer-Encoding. */
+function keptHeaders(raw: string, root: MimePart): string {
+  return raw
+    .slice(0, root.bodyStart)
+    .replace(/\r?\n\r?\n$/, '')
+    .split(/\r?\n(?![ \t])/)
+    .filter((h) => !/^content-(type|transfer-encoding)\s*:/i.test(h))
+    .join('\r\n');
+}
+
+const PLAIN_HISTORY = /(^|\n)>|(^|\n)-- ?\n|(^|\n)-{5,} ?Forwarded message/;
 
 /** Rewrite the typed part of a raw draft. Returns the new raw (binary string). */
 export function reviseRawDraft(raw: string, body: HumanDraftBody, opts: SpliceOptions): RevisedRaw {
@@ -390,6 +415,17 @@ export function reviseRawDraft(raw: string, body: HumanDraftBody, opts: SpliceOp
   if (htmlLeaf) {
     const oldHtml = decodeLeaf(raw, htmlLeaf);
     const spliced = spliceGmailHtml(oldHtml, typed.html, opts);
+    if (htmlLeaf === root) {
+      // The whole message is one HTML part: keep every header except the two
+      // that describe the body, which are rewritten for the new content.
+      return {
+        raw: `${keptHeaders(raw, root)}\r\n${leafSource('text/html', spliced.html)}\r\n`,
+        signatureAdded: spliced.signatureAdded,
+        signatureCount: countSignatures(spliced.html),
+        keptTailHtml: spliced.keptTailHtml,
+        keptTailText: '',
+      };
+    }
     const edits = [{ start: htmlLeaf.start, end: htmlLeaf.end, text: leafSource('text/html', spliced.html) }];
     let keptTailText = '';
     if (textLeaf) {
@@ -421,15 +457,7 @@ export function reviseRawDraft(raw: string, body: HumanDraftBody, opts: SpliceOp
     `Content-Type: multipart/alternative; boundary="${b}"\r\n\r\n` +
     `--${b}\r\n${leafSource('text/plain', newText)}\r\n--${b}\r\n${leafSource('text/html', spliced.html)}\r\n--${b}--`;
   const result = { signatureAdded: spliced.signatureAdded, signatureCount: countSignatures(spliced.html), keptTailHtml: '', keptTailText: '' };
-  if (leaf === root) {
-    // The whole message is the body part: keep its headers except the content ones.
-    const headerText = raw.slice(0, root.bodyStart).replace(/\r?\n\r?\n$/, '');
-    const kept = headerText
-      .split(/\r?\n(?![ \t])/)
-      .filter((h) => !/^content-(type|transfer-encoding)\s*:/i.test(h))
-      .join('\r\n');
-    return { raw: `${kept}\r\n${alt}\r\n`, ...result };
-  }
+  if (leaf === root) return { raw: `${keptHeaders(raw, root)}\r\n${alt}\r\n`, ...result };
   return { raw: replaceRanges(raw, [{ start: leaf.start, end: leaf.end, text: alt }]), ...result };
 }
 
@@ -561,11 +589,13 @@ export async function reviseHumanDraft(provider: HumanDraftCapable, o: ReviseHum
   const attachmentsUnchanged = attKey(fb.attachments) === attKey(fa.attachments);
   if (!attachmentsUnchanged) problems.push('Attachments differ from the original draft.');
   const expected = plainStart(typedBody(o).text);
-  const newBodyPresent = !!expected && fa.text.replace(/\s+/g, ' ').includes(expected);
+  const savedText = fa.text || htmlToText(fa.html);
+  const newBodyPresent = !!expected && savedText.replace(/\s+/g, ' ').includes(expected);
   if (!newBodyPresent) problems.push('The saved draft does not start with the new text.');
   // The quote, attribution and any signature must have come through verbatim.
   const flat = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim();
-  const historyPreserved = fa.html.includes(revised.keptTailHtml) && flat(fa.text).includes(flat(revised.keptTailText));
+  const lf = (s: string) => s.replace(/\r\n?/g, '\n');
+  const historyPreserved = lf(fa.html).includes(lf(revised.keptTailHtml)) && flat(fa.text).includes(flat(revised.keptTailText));
   if (!historyPreserved) problems.push('The quoted history or signature did not come through unchanged.');
   const signatureCount = countSignatures(fa.html);
   if (signatureCount > 1) problems.push(`The saved draft carries ${signatureCount} signatures.`);

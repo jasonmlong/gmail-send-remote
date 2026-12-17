@@ -340,17 +340,14 @@ var ENVELOPE_TEXT_FIELDS = ['subject', 'in-reply-to', 'references'];
  * the owner's draft either.
  */
 function assertSameEnvelope_(newHeaders, existingHeaders) {
-  var norm = function (v) { return v === null ? '' : String(v).replace(/\s+/g, ' ').trim(); };
-  for (var i = 0; i < ENVELOPE_ADDRESS_FIELDS.length; i++) {
-    var f = ENVELOPE_ADDRESS_FIELDS[i];
-    if (addressSet_(headerField_(newHeaders, f)) !== addressSet_(headerField_(existingHeaders, f))) {
+  // Exact comparison of every occurrence, not a parsed address set: an
+  // address parser can be fooled by crafted quoting into reading two headers
+  // as the same recipients, and the client keeps these headers verbatim.
+  var fields = ENVELOPE_ADDRESS_FIELDS.concat(ENVELOPE_TEXT_FIELDS);
+  for (var i = 0; i < fields.length; i++) {
+    var f = fields[i];
+    if (headerValues_(newHeaders, f).join('\n') !== headerValues_(existingHeaders, f).join('\n')) {
       throw draftError_('restricted', 'Editing the owner\'s draft cannot change its ' + f + ' header.');
-    }
-  }
-  for (var j = 0; j < ENVELOPE_TEXT_FIELDS.length; j++) {
-    var g = ENVELOPE_TEXT_FIELDS[j];
-    if (norm(headerField_(newHeaders, g)) !== norm(headerField_(existingHeaders, g))) {
-      throw draftError_('restricted', 'Editing the owner\'s draft cannot change its ' + g + ' header.');
     }
   }
 }
@@ -511,6 +508,38 @@ function headerField_(headers, name) {
   return null;
 }
 
+/** Every occurrence of a header, unfolded, in order. */
+function headerValues_(headers, name) {
+  var lines = headers.split(/\r?\n/);
+  var out = [];
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    var idx = line.indexOf(':');
+    if (idx > 0 && !/^[ \t]/.test(line) && line.slice(0, idx).trim().toLowerCase() === name) {
+      var v = line.slice(idx + 1);
+      while (i + 1 < lines.length && /^[ \t]/.test(lines[i + 1])) v += ' ' + lines[++i].trim();
+      out.push(v.replace(/\s+/g, ' ').trim());
+    }
+  }
+  return out;
+}
+
+/**
+ * The header block of a raw message given as bytes, found by locating the
+ * blank line in the bytes themselves. Refuses rather than truncates: checking
+ * only a prefix of the headers while sending all of them would let a header
+ * placed past the limit through unchecked.
+ */
+function headerSectionFromBytes_(bytes) {
+  var cap = Math.min(bytes.length, 256 * 1024);
+  for (var i = 0; i < cap; i++) {
+    var b = bytes[i] & 0xff;
+    if (b === 10 && i + 1 < bytes.length && (bytes[i + 1] & 0xff) === 10) return bytesToBinaryString_(bytes, i);
+    if (b === 13 && i + 3 < bytes.length && (bytes[i + 1] & 0xff) === 10 && (bytes[i + 2] & 0xff) === 13 && (bytes[i + 3] & 0xff) === 10) return bytesToBinaryString_(bytes, i);
+  }
+  throw new Error('Malformed raw message: no end of headers within 256 KB');
+}
+
 function addressSet_(value) {
   if (!value) return '';
   return GmailSendCore.parseAddressList(value).map(function (a) { return String(a.email || '').toLowerCase(); }).filter(Boolean).sort().join(',');
@@ -599,8 +628,14 @@ var ALLOWED_RAW_HEADERS = {
   'in-reply-to': true,
   references: true,
   'content-type': true,
+  'content-transfer-encoding': true,
   'message-id': true,
 };
+
+// Headers that may appear once. A second To, Cc or Bcc line is delivered to as
+// well, so allowing repeats would let extra recipients ride past every check
+// that only reads the first one.
+var SINGLETON_HEADERS = { 'mime-version': true, date: true, subject: true, from: true, to: true, cc: true, bcc: true, 'reply-to': true, 'in-reply-to': true, references: true, 'content-type': true, 'content-transfer-encoding': true, 'message-id': true };
 
 /**
  * @param {string} raw header text is all that is inspected
@@ -619,12 +654,17 @@ function assertSafeRaw_(raw, existingHeaders) {
     var idx = line.indexOf(':');
     if (idx < 1) throw new Error('Malformed header line in raw message');
     var name = line.slice(0, idx).trim().toLowerCase();
+    var head = raw.split(/\r?\n\r?\n/)[0];
+    if (Object.prototype.hasOwnProperty.call(SINGLETON_HEADERS, name) && headerValues_(head, name).length > 1) {
+      throw new Error('Header may appear only once in a raw draft: ' + name);
+    }
     if (Object.prototype.hasOwnProperty.call(ALLOWED_RAW_HEADERS, name)) continue;
     if (existingHeaders !== undefined) {
-      var mine = headerField_(raw.split(/\r?\n\r?\n/)[0], name);
-      var theirs = headerField_(existingHeaders, name);
-      if (name === 'bcc' && theirs !== null && addressSet_(mine) === addressSet_(theirs)) continue;
-      if (name !== 'bcc' && theirs !== null && mine === theirs) continue;
+      // Carried over from the owner's draft only if every occurrence is what
+      // is already there (whitespace aside).
+      var mine = headerValues_(head, name);
+      var theirs = headerValues_(existingHeaders, name);
+      if (theirs.length && mine.join('\n') === theirs.join('\n')) continue;
     }
     throw new Error('Header not permitted in a raw draft: ' + name);
   }
@@ -705,14 +745,18 @@ function updateDraftLocked_(draftId, raw, threadId, opts) {
     if (sha256Hex_(bytes) !== opts.expectedSha256) {
       throw draftError_('conflict', 'Draft ' + id + ' changed after you read it. Read it again before editing; nothing was overwritten.');
     }
-    existingHeaders = headerSection_(bytesToBinaryString_(bytes, 64 * 1024));
+    existingHeaders = headerSectionFromBytes_(bytes);
+    // The owner's draft stays in its own conversation.
+    if (threadId && current.message && current.message.threadId && threadId !== current.message.threadId) {
+      throw draftError_('restricted', 'Editing the owner\'s draft cannot move it to another conversation.');
+    }
   }
 
   var resource;
   if (opts.rawB64) {
     if (typeof opts.rawB64 !== 'string') throw new Error('rawB64 must be a string');
     var newBytes = Utilities.base64DecodeWebSafe(opts.rawB64);
-    var newHeaders = headerSection_(bytesToBinaryString_(newBytes, 64 * 1024));
+    var newHeaders = headerSectionFromBytes_(newBytes);
     assertSafeRaw_(newHeaders + '\r\n\r\n', existingHeaders);
     if (existingHeaders !== undefined) assertSameEnvelope_(newHeaders, existingHeaders);
     resource = { message: { raw: Utilities.base64EncodeWebSafe(newBytes) } };
@@ -720,7 +764,7 @@ function updateDraftLocked_(draftId, raw, threadId, opts) {
     resource = { message: { raw: rawToWebSafe_(assertSafeRaw_(raw, existingHeaders)) } };
     if (existingHeaders !== undefined) assertSameEnvelope_(headerSection_(raw), existingHeaders);
   }
-  var keepThread = threadId || (current.message && current.message.threadId);
+  var keepThread = existingHeaders !== undefined ? current.message && current.message.threadId : threadId || (current.message && current.message.threadId);
   if (keepThread) resource.message.threadId = keepThread;
 
   var updated = Gmail.Users.Drafts.update(resource, 'me', id);
