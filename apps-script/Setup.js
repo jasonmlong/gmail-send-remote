@@ -224,6 +224,8 @@ function setAllowHumanDraftEdit(flag) {
   PropertiesService.getScriptProperties().setProperty('GMAIL_SEND_ALLOW_HUMAN_DRAFT_EDIT', flag ? '1' : '0');
   Logger.log('Editing drafts written in Gmail is now ' + (flag ? 'ENABLED (guarded: digest match required)' : 'disabled'));
 }
+/** Run from the editor's Run button: turns the switch above on (Run passes no argument). */
+function enableHumanDraftEdit() { setAllowHumanDraftEdit(true); }
 function setAllowSettingsWrite(flag) {
   PropertiesService.getScriptProperties().setProperty('GMAIL_SEND_ALLOW_SETTINGS_WRITE', flag ? '1' : '0');
   Logger.log('saveSignature is now ' + (flag ? 'ENABLED for tokens holding "settings"' : 'disabled for every token'));
