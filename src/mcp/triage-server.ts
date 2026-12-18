@@ -8,6 +8,7 @@
  * settings, filters, forwarding or labels themselves. The Apps Script
  * deployment enforces every rule again on its side.
  */
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -18,7 +19,9 @@ import { type CardPoster, DiscordCardPoster } from '../triage/discord.js';
 import { TRIAGE_ACTION_NAMES, type TriageAction, TriageService } from '../triage/service.js';
 import { TriageStore } from '../triage/store.js';
 
-export const TRIAGE_VERSION = '0.1.0';
+import { TRIAGE_CLIENT_VERSION } from '../triage/version.js';
+
+export const TRIAGE_VERSION = TRIAGE_CLIENT_VERSION;
 
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (e: unknown) => ({ isError: true, content: [{ type: 'text' as const, text: `Error: ${e instanceof Error ? e.message : String(e)}` }] });
@@ -35,8 +38,10 @@ export function assertCaller(cfg: Pick<TriageConfig, 'caller' | 'callerWorkspace
     throw new Error(`[permission] This triage server is only for Sam (agent "${TRIAGE_ALLOWED_CALLER}"); this entry is configured for "${cfg.caller || '(nobody)'}".`);
   }
   const turn = (meta as Record<string, { workspaces?: Record<string, unknown> }> | undefined)?.['x-codex-turn-metadata'];
-  const paths = Object.keys(turn?.workspaces ?? {}).map((p) => p.replace(/\/+$/, ''));
-  const foreign = paths.filter((p) => p !== cfg.callerWorkspace && !p.startsWith(cfg.callerWorkspace + '/'));
+  const norm = (p: string) => path.posix.normalize(p).replace(/\/+$/, '');
+  const home = norm(cfg.callerWorkspace);
+  const paths = Object.keys(turn?.workspaces ?? {}).map(norm);
+  const foreign = paths.filter((p) => p !== home && !p.startsWith(home + '/'));
   if (foreign.length) throw new Error(`[permission] This triage server is only for Sam; the call came from another workspace (${foreign.join(', ')}).`);
 }
 

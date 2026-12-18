@@ -169,6 +169,23 @@ describe('gmail-triage MCP server', () => {
     expect((await call('gmail_triage_undo', { operationId: 'op-../../x' })).isError).toBe(true);
   });
 
+  it('never asks the approver about a change that cannot happen: host writes off, or deployment not live', async () => {
+    const off = await connect(cfgWith({ writeEnabled: false }));
+    const r1 = await off.call('gmail_trash', { messageIds: [promo], dryRun: false });
+    expect(r1.json.note).toMatch(/no approval was requested/);
+    apiCtx.setMode('dry-run');
+    const dry = await connect(cfgWith());
+    const r2 = await dry.call('gmail_trash', { messageIds: [promo], dryRun: false });
+    expect(r2.json.note).toMatch(/dry-run mode/);
+    expect(cardsPosted).toHaveLength(0);
+  });
+
+  it('a workspace path that climbs out of Sam\'s workspace is refused', async () => {
+    const sam = await connect(cfgWith());
+    const r = await sam.call('gmail_list_labels', {}, { 'x-codex-turn-metadata': { workspaces: { '/home/node/.openclaw/workspace/../workspace-cmo': {} } } });
+    expect(r.text).toMatch(/another workspace/);
+  });
+
   it('a wrong mailbox in this host\'s settings changes nothing', async () => {
     const { call } = await connect(cfgWith({ mailbox: 'someone@else.example' }));
     expect((await call('gmail_archive', { messageIds: [promo], dryRun: false })).text).toMatch(/wrong_mailbox/);

@@ -27,6 +27,7 @@ export interface FakeMsg {
   history: number;
   headers: Record<string, string>;
   body: string;
+  bodyType: string;
   attachments: string[];
 }
 
@@ -57,9 +58,9 @@ export class FakeGmail {
   afterChange: ((id: string) => void) | null = null;
   lastList: Record<string, unknown> | null = null;
 
-  add(threadId: string, labels: string[], from: string, subject: string, snippet = 'hello', date = Date.UTC(2026, 11, 1), extra: { headers?: Record<string, string>; body?: string; attachments?: string[] } = {}): string {
+  add(threadId: string, labels: string[], from: string, subject: string, snippet = 'hello', date = Date.UTC(2026, 11, 1), extra: { headers?: Record<string, string>; body?: string; bodyType?: string; attachments?: string[] } = {}): string {
     const id = 'm' + (this.seq++).toString(16).padStart(15, '0');
-    this.msgs.set(id, { id, threadId, labels: new Set(labels), from, subject, snippet, date, history: ++this.history, headers: extra.headers ?? {}, body: extra.body ?? 'Hello there.', attachments: extra.attachments ?? [] });
+    this.msgs.set(id, { id, threadId, labels: new Set(labels), from, subject, snippet, date, history: ++this.history, headers: extra.headers ?? {}, body: extra.body ?? 'Hello there.', bodyType: extra.bodyType ?? 'text/plain', attachments: extra.attachments ?? [] });
     return id;
   }
   /** What a person does in Gmail: change labels, which moves the message's historyId. */
@@ -86,8 +87,8 @@ export class FakeGmail {
     if (full) {
       payload.mimeType = 'multipart/mixed';
       payload.parts = [
-        { mimeType: 'text/plain', filename: '', body: { data: Buffer.from(m.body, 'utf8').toString('base64url') } },
-        ...m.attachments.map((f) => ({ mimeType: 'application/pdf', filename: f, body: { attachmentId: 'att-' + f } })),
+        { mimeType: m.bodyType, filename: '', body: { data: Buffer.from(m.body, 'utf8').toString('base64url') } },
+        ...m.attachments.map((f, i) => ({ mimeType: 'application/pdf', filename: f, body: { attachmentId: 'att-' + i } })),
       ];
     }
     return { id: m.id, threadId: m.threadId, labelIds: [...m.labels], snippet: m.snippet, internalDate: String(m.date), historyId: String(m.history), payload };
@@ -102,7 +103,9 @@ export class FakeGmail {
           get: (_u: string, id: string) => {
             const l = g.labels.find((x) => x.id === id)!;
             const with_ = [...g.msgs.values()].filter((m) => m.labels.has(id));
-            return { ...l, messagesTotal: with_.length, messagesUnread: with_.filter((m) => m.labels.has('UNREAD')).length, threadsTotal: new Set(with_.map((m) => m.threadId)).size, threadsUnread: 0 };
+            // Like Gmail's JSON, zero counts are left out.
+            const counts: Record<string, number> = { messagesTotal: with_.length, messagesUnread: with_.filter((m) => m.labels.has('UNREAD')).length, threadsTotal: new Set(with_.map((m) => m.threadId)).size, threadsUnread: 0 };
+            return { ...l, ...Object.fromEntries(Object.entries(counts).filter(([, v]) => v !== 0)) };
           },
         },
         Messages: {
@@ -142,6 +145,7 @@ export class FakeGmail {
             if (!m) g.notFound();
             m.labels.add('TRASH');
             m.labels.delete('INBOX');
+            m.labels.delete('SPAM');
             g.changed(m);
             return g.resource(m);
           },
@@ -184,7 +188,9 @@ interface DiscordMsg {
   id: string;
   channel_id: string;
   author: { id: string; bot?: boolean };
+  type: number;
   content: string;
+  embeds?: unknown[];
   timestamp: string;
   edited_timestamp?: string | null;
   message_reference?: { message_id: string };
@@ -196,7 +202,8 @@ export class FakeDiscord {
   status = 200;
   post(author: string, content: string, opts: { bot?: boolean; replyTo?: string; at?: Date; channel?: string } = {}): string {
     const id = String(this.seq++);
-    this.msgs.push({ id, channel_id: opts.channel ?? CHANNEL, author: { id: author, bot: opts.bot }, content, timestamp: (opts.at ?? new Date()).toISOString(), edited_timestamp: null, message_reference: opts.replyTo ? { message_id: opts.replyTo } : undefined });
+    const channel = opts.channel ?? CHANNEL;
+    this.msgs.push({ id, channel_id: channel, author: { id: author, bot: opts.bot }, type: opts.replyTo ? 19 : 0, content, embeds: [], timestamp: (opts.at ?? new Date()).toISOString(), edited_timestamp: null, message_reference: opts.replyTo ? { type: 0, message_id: opts.replyTo, channel_id: channel } : undefined });
     return id;
   }
   edit(id: string, content?: string): void {
@@ -210,7 +217,9 @@ export class FakeDiscord {
   reply(cardId: string, author: string, content: string, at?: Date): string {
     return this.post(author, content, { replyTo: cardId, at });
   }
-  fetch(url: string) {
+  userAgents: string[] = [];
+  fetch(url: string, opts?: { headers?: Record<string, string> }) {
+    this.userAgents.push(opts?.headers?.['User-Agent'] ?? '');
     const resp = (code: number, body: unknown) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
     if (this.status !== 200) return resp(this.status, { message: 'error' });
     const one = /\/channels\/(\d+)\/messages\/(\d+)$/.exec(url);
@@ -228,7 +237,13 @@ export class FakeDiscord {
   }
 }
 
+export interface TriageHooks {
+  onLock?: () => void;
+  failSet?: (key: string) => boolean;
+}
+
 export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, string> = {}) {
+  const hooks: TriageHooks = {};
   const bag: Record<string, string> = {
     GMAIL_TRIAGE_DISCORD_BOT_TOKEN: 'fake-bot-token',
     GMAIL_TRIAGE_DISCORD_CHANNEL_ID: CHANNEL,
@@ -239,6 +254,9 @@ export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, s
   const store = {
     getProperty: (k: string) => (k in bag ? bag[k] : null),
     setProperty: (k: string, v: string) => {
+      // Apps Script refuses a value over 9 KB.
+      if (k.length + v.length > 9 * 1024) throw new Error('Argument too large: value');
+      if (hooks.failSet && hooks.failSet(k)) throw new Error('Service invoked too many times: properties');
       bag[k] = v;
     },
     deleteProperty: (k: string) => {
@@ -254,7 +272,15 @@ export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, s
     ContentService: { MimeType: { JSON: 'application/json' }, createTextOutput: (s: string) => ({ setMimeType: () => ({ getContent: () => s }) }) },
     PropertiesService: { getScriptProperties: () => store },
     Session: { getEffectiveUser: () => ({ getEmail: () => g.mailbox }) },
-    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock: () => {
+          if (hooks.onLock) hooks.onLock();
+          return true;
+        },
+        releaseLock: () => {},
+      }),
+    },
     Logger: { log: (s: string) => logs.push(String(s)) },
     Utilities: {
       getUuid: () => `${(uuid++).toString(16).padStart(8, '0')}-2222-3333-4444-555555555555`,
@@ -265,7 +291,7 @@ export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, s
       DigestAlgorithm: { SHA_256: 'SHA_256' },
       Charset: { UTF_8: 'utf8' },
     },
-    UrlFetchApp: { fetch: (url: string) => d.fetch(url) },
+    UrlFetchApp: { fetch: (url: string, o: { headers?: Record<string, string> }) => d.fetch(url, o) },
     Gmail: g.service(),
   };
   const ctx = vm.createContext(sandbox);
@@ -278,6 +304,7 @@ export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, s
   const post = (body: Record<string, unknown>, tok = token) => JSON.parse((c.doPost({ postData: { contents: JSON.stringify({ token: tok, ...body }) } }) as { getContent(): string }).getContent());
   return {
     post,
+    hooks,
     props: bag,
     logs,
     token,

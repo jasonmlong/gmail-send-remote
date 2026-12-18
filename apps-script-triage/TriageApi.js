@@ -55,7 +55,7 @@ function doPost(e) {
 var TRIAGE_API = {
   // ---- read ----
   status: { cap: 'read', fn: function (r, auth) { return triageStatus_(auth); } },
-  listLabels: { cap: 'read', fn: function (r) { return triageListLabels_(r.includeCounts !== false); } },
+  listLabels: { cap: 'read', fn: function (r) { return triageListLabels_(r, r.includeCounts !== false); } },
   search: { cap: 'read', fn: function (r) { return triageSearch_(r); } },
   // ---- triage: preview never changes mail; apply and undo are mode-gated ----
   preview: { cap: 'triage', fn: function (r) { return triagePreview_(r); } },

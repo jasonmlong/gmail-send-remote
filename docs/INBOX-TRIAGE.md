@@ -49,6 +49,7 @@ act on it.
 
 | Tool | Input | Notes |
 |---|---|---|
+| (all reads) | | Label listing and search also check the pinned mailbox. Search terms are parenthesised, so an `OR` cannot escape `GMAIL_TRIAGE_QUERY_SCOPE` or the filters. |
 | `gmail_triage_status` | none | Shows the mode, the host switch, the policy, the evaluation dates and whether approvals are configured. Read-only. |
 | `gmail_list_labels` | `includeCounts?` | Returns `id`, `name`, `path[]`, `parent`, `type`, `messagesTotal/Unread`, `threadsTotal/Unread` and `triageAllowed` for every label. |
 | `gmail_search_messages` | `query?` (Gmail syntax, one line), `category?` (primary, social, promotions, updates, forums), `after?`/`before?` (YYYY-MM-DD), `inSpam?`, `includeSpamTrash?`, `labelIds?`, `max?` (100 at most), `pageToken?` | Returns `messageId`, `threadId`, `date`, `from`, `subject`, `snippet`, `labelIds`, `labelNames`, `unread`, `starred`, `inInbox`, `inSpam`, `inTrash`, `isDraft`, `category` and `nextPageToken`. |
@@ -82,16 +83,23 @@ id is `op-` followed by 32 hex characters.
        channel, after the plan was made;
      - the card was never edited (Sam could in principle use the bot's credential to edit a card,
        so an edited card never counts);
+     - the card is plain text only: no embeds, files, buttons or polls (cards are posted with
+       link previews off);
      - the approving reply was never edited;
-     - the approval is a Discord **reply to that card**, saying `approve`, from a configured
-       approver, made before the plan expired;
+     - the approval is a Discord **reply to that card** from a configured approver, made before
+       the plan expired, whose whole text is `approve`, `approved`, `yes` or `go` (optionally
+       followed by the card code). "yes, but wait" is not an approval;
      - the approval has not already been used by another operation.
-   - A `reject` reply stops the batch.
+   - **A rejection always wins.** A reply starting with reject, no, cancel, stop, wait, hold or
+     don't stops the batch, even if it came after an approval or was edited.
    - **During the first 14 days after triage first goes live, only Catalina can approve trash.**
      After that, trash still needs an approval. Only the approver list can change: there is no
      setting to turn trash approval off, so that takes a code change.
 3. **Apply.** The script checks the signature, the mailbox (the one pinned at setup, the one
    Gmail reports, and the one the host expects), the expiry, the operation id and the approval.
+   It checks the mode, the expiry and the policy again once it holds the lock, and checks the
+   mode again before every single message, so the emergency stop also halts a batch already
+   running. If the record of a change cannot be saved, the batch stops at that message.
    Then, one message at a time, it:
    - reads the message again;
    - reports `already_applied` if the change is already there, so a retry is safe;
@@ -150,7 +158,9 @@ id is `op-` followed by 32 hex characters.
     court, NDA or DocuSign.
   - **Personal** mail is never trashed: Gmail's Personal category, plus any configured senders
     and labels.
-  - **Any message with an attachment** is never trashed.
+  - **Any message with an attachment**, named or not, is never trashed. Neither is mail whose
+    body cannot be decoded, or whose text runs past 500 KB.
+  - Trashing a message in Spam takes it out of Spam, as Gmail does; undo puts it back in Spam.
 
   Protected mail can still be labelled or archived, which loses nothing.
 - **Extending the protections:** add to them with `GMAIL_TRIAGE_PROTECTION`. The defaults cannot
@@ -274,8 +284,8 @@ The consent screen names the project, so check it is **gmail-triage**.
 ## Tests (all synthetic, offline)
 
 `tests/triage-endpoint.test.ts` runs the real Apps Script files in a VM against a fake Gmail and
-a fake Discord (60 tests). `tests/triage-mcp.test.ts` drives the MCP server end to end
-(9 tests). They cover:
+a fake Discord (74 tests). `tests/triage-mcp.test.ts` drives the MCP server end to end
+(11 tests). They cover:
 
 - wrong mailbox, both in the request and in the account the script runs as;
 - mixed-age conversations (archiving an old message leaves the newer reply in the inbox, with
@@ -308,6 +318,13 @@ a fake Discord (60 tests). `tests/triage-mcp.test.ts` drives the MCP server end 
   - body and attachment protection;
   - the not-bulk rule;
   - record pruning and the full-store refusal;
+  - round 2: the Discord user agent; approval wording; rejection precedence; cards with embeds;
+    non-reply message types; the emergency stop pressed during the lock wait and mid-batch; a
+    failed record write stopping the batch; trash and undo of Spam; a failure between the two
+    steps of an undo; unnamed attachments; HTML style padding; very long bodies; bad custom
+    patterns; decoy sender addresses; `OR` in search; prototype-name inputs; the mailbox check
+    on reads; zero label counts; labels on cards; no card while changes are off; and `..` in the
+    caller path;
 - prompt injection in a received email: it changes nothing, Markdown and mentions are escaped on
   the card, protected words still protect, and control and direction characters are stripped;
 - tampered plans, the label allowlist, batch limits, read-only tokens, the absence of any send,
@@ -315,6 +332,15 @@ a fake Discord (60 tests). `tests/triage-mcp.test.ts` drives the MCP server end 
   workspace is refused), dry run by default, the host write switch, and an audit log free of
   content and tokens;
 - that the drafting server's tool list is unchanged.
+
+## Review
+
+- **Round 1, Codex:** 7 high and 2 medium findings, all fixed with tests.
+- **Round 2, Gemini 4 Neon end pass:** 5 high, 8 medium and 3 low findings, all fixed with tests.
+
+The round-2 fixes were not reviewed a third time. Your process caps security work at two
+rounds. Reports: `review/codex1.json` and `review/gemini1.json` in the session scratch folder;
+the findings and fixes are summarised in the commits.
 
 ## Known limits
 
