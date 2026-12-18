@@ -47,7 +47,8 @@ var TRIAGE_DEFAULT_POLICY = {
 };
 
 // Ceilings no policy can raise.
-var TRIAGE_LIMITS = { maxBatch: 100, maxApprovalBatch: 20, approvalTtlHours: 72, undoDays: 29 };
+// maxBatch is also bounded by the per-operation record, which must fit one Script Property (9 KB).
+var TRIAGE_LIMITS = { maxBatch: 60, maxApprovalBatch: 20, approvalTtlHours: 72, undoDays: 29 };
 var TRIAGE_EVALUATION_DAYS = 14;
 var TRIAGE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -56,12 +57,16 @@ var TRIAGE_DEFAULT_PROTECTION = {
     '\\b(invoices?|receipts?|payments?|paid|payroll|bank|banking|statements?|tax|taxes|irs|1099|w-?2|w-?9|wire|ach|refunds?|billing|overdue|past due|credit card|quickbooks|intuit|stripe|paypal|venmo|zelle|brokerage|401\\(?k\\)?|loan|mortgage|remittance)\\b',
   legal:
     '\\b(contracts?|agreements?|legal|attorney|lawyer|counsel|court|subpoena|lawsuit|litigation|settlement|nda|docusign|hellosign|e-?sign|signature (requested|required)|notice of|compliance|engagement letter)\\b',
+  // Words that mark financial or legal mail even inside a body or an attachment name. Narrower than
+  // the header patterns above, because marketing footers say "payment" and "billing" all the time.
+  bodyFinancial:
+    '\\b(invoice|statement of account|account statement|tax (form|return|document)|1099|w-?2|payroll|wire transfer|bank account|routing number|account number|amount due|past due|remittance)\\b',
+  bodyLegal: '\\b(contract|agreement|subpoena|attorney|lawsuit|litigation|court|nda|docusign|signature (requested|required))\\b',
   personalLabels: ['CATEGORY_PERSONAL'],
   personalSenders: [],
   protectedLabelNames: [],
 };
 
-var TRIAGE_SYSTEM_LABELS_TOUCHABLE = { INBOX: true, UNREAD: true, SPAM: true, TRASH: true };
 
 // ---- small helpers -------------------------------------------------------------
 
@@ -225,23 +230,59 @@ function triageProtection_() {
   return p;
 }
 
-/** Why a message must not be trashed: financial, legal or personal. Empty when none apply. */
+/** Text of a message's body parts and its attachment names, read from the full message. */
+function triageContent_(messageId) {
+  var full = Gmail.Users.Messages.get('me', messageId, { format: 'full' });
+  var texts = [];
+  var files = [];
+  var budget = 100000;
+  var walk = function (part) {
+    if (!part) return;
+    if (part.filename) files.push(String(part.filename));
+    var mt = String(part.mimeType || '');
+    if (budget > 0 && part.body && part.body.data && (mt === 'text/plain' || mt === 'text/html')) {
+      var text = '';
+      try {
+        text = Utilities.newBlob(Utilities.base64DecodeWebSafe(part.body.data)).getDataAsString();
+      } catch (e) {
+        text = '';
+      }
+      if (mt === 'text/html') text = text.replace(/<[^>]*>/g, ' ');
+      text = text.slice(0, budget);
+      budget -= text.length;
+      texts.push(text);
+    }
+    (part.parts || []).forEach(walk);
+  };
+  walk(full.payload);
+  return { full: full, text: texts.join(' '), files: files };
+}
+
+/**
+ * Why a message must not be trashed. Empty only when it is clearly bulk or
+ * automated mail with nothing financial, legal or personal about it: trash
+ * fails closed, so anything uncertain stays.
+ */
 function triageProtectedReasons_(msg, labelIndex) {
   var prot = triageProtection_();
-  var from = triageHeader_(msg, 'From');
-  var subject = triageHeader_(msg, 'Subject');
-  var text = from + ' ' + subject;
+  var c = triageContent_(msg.id);
+  var full = c.full;
+  var from = triageHeader_(full, 'From');
+  var subject = triageHeader_(full, 'Subject');
+  var head = from + ' ' + subject + ' ' + (full.snippet || '');
+  var body = c.text + ' ' + c.files.join(' ');
   var reasons = [];
-  var test = function (pattern) {
+  var test = function (pattern, text) {
     try {
       return pattern ? new RegExp(pattern, 'i').test(text) : false;
     } catch (e) {
       return false;
     }
   };
-  if (test(prot.financial) || test(prot.financialExtra)) reasons.push('financial');
-  if (test(prot.legal) || test(prot.legalExtra)) reasons.push('legal');
-  var labels = msg.labelIds || [];
+  if (test(prot.financial, head) || test(prot.financialExtra, head) || test(prot.bodyFinancial, body) || test(prot.financialExtra, body)) reasons.push('financial');
+  if (test(prot.legal, head) || test(prot.legalExtra, head) || test(prot.bodyLegal, body) || test(prot.legalExtra, body)) reasons.push('legal');
+  if (c.files.length) reasons.push('has-attachment');
+  var labels = full.labelIds || msg.labelIds || [];
   var sender = triageSenderEmail_(from);
   var personal = prot.personalLabels.some(function (l) { return triageHas_(labels, l); }) ||
     prot.personalSenders.some(function (s) {
@@ -251,6 +292,14 @@ function triageProtectedReasons_(msg, labelIndex) {
   if (personal) reasons.push('personal');
   var named = prot.protectedLabelNames.map(function (n) { return n.toLowerCase(); });
   if (named.length && labels.some(function (id) { var l = labelIndex.byId[id]; return l && named.indexOf(String(l.name).toLowerCase()) !== -1; })) reasons.push('protected-label');
+  // Eligibility: only mail that announces itself as bulk or automated, or that
+  // Gmail already filed as Spam, Promotions, Social or Forums, may be trashed.
+  var precedence = triageHeader_(full, 'Precedence').toLowerCase();
+  var auto = triageHeader_(full, 'Auto-Submitted').toLowerCase();
+  var bulk = !!triageHeader_(full, 'List-Unsubscribe') || !!triageHeader_(full, 'List-Id') ||
+    /^(bulk|list|junk)$/.test(precedence.trim()) || (auto && auto !== 'no') ||
+    ['SPAM', 'CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', 'CATEGORY_FORUMS'].some(function (l) { return triageHas_(labels, l); });
+  if (!bulk) reasons.push('not-bulk');
   return reasons;
 }
 
@@ -519,6 +568,7 @@ function triageEvaluate_(msg, wanted, idx, policy) {
           var la = triageResolveLabel_(adds[a], idx);
           if (!la) return refuse('Label not found: ' + triageClean_(adds[a], 80));
           if (!triageLabelAllowed_(la, policy)) return refuse('Label "' + la.name + '" is not on the triage allowlist.');
+          if (triageIsDraftRelated_(la)) return refuse('Label "' + la.name + '" is draft-related; triage leaves draft labels to people.');
           add[la.id] = true;
         }
         for (var b = 0; b < removes.length; b++) {
@@ -554,7 +604,7 @@ function triageEvaluate_(msg, wanted, idx, policy) {
         if (starred) return refuse('Starred messages are never trashed by triage.');
         var reasons = triageProtectedReasons_(msg, idx);
         res.protectedReasons = reasons;
-        if (reasons.length) return refuse('Protected (' + reasons.join(', ') + '): triage never trashes it.');
+        if (reasons.length) return refuse('Protected (' + reasons.join(', ') + '): triage never trashes it. Only bulk or automated mail with nothing financial, legal or personal in it can be trashed.');
         if (triageHas_(before, 'TRASH')) {
           res.status = 'no_change';
           return res;
@@ -695,6 +745,7 @@ function triagePreview_(r) {
       remove: ev.remove,
       before: ev.before,
       expect: ev.expect,
+      historyId: String(msg.historyId || ''),
       requiresApproval: summary.requiresApproval,
       from: summary.from,
       subject: summary.subject,
@@ -764,25 +815,29 @@ var TRIAGE_REJECT = /^\s*(reject|rejected|no|cancel|stop)\b/i;
 
 /**
  * An approval is a reply, from a configured approver, to the exact card this
- * plan produces, posted in the configured channel by the configured bot, made
- * before the plan expired, and not already used by another operation.
+ * plan produces, posted in the configured channel by the configured bot after
+ * the plan was made and never edited, made before the plan expired. Whether it
+ * was already used is checked again under the lock, where it is claimed.
  */
-function triageCheckApproval_(plan, cardMessageId, operationId) {
+function triageCheckApproval_(plan, cardMessageId) {
   var p = triageProps_();
   var channel = p.getProperty('GMAIL_TRIAGE_DISCORD_CHANNEL_ID');
   var cardAuthor = p.getProperty('GMAIL_TRIAGE_DISCORD_CARD_AUTHOR_ID');
   if (!channel || !cardAuthor) throw triageErr_('approval', 'Approvals are not configured: set GMAIL_TRIAGE_DISCORD_CHANNEL_ID and GMAIL_TRIAGE_DISCORD_CARD_AUTHOR_ID.');
   if (typeof cardMessageId !== 'string' || !/^\d{15,22}$/.test(cardMessageId)) throw triageErr_('approval', 'This batch needs an approval and no approval card was given. Request one with the preview.');
   var approvers = triageApprovers_(plan.approvalActions);
+  var createdMs = Date.parse(plan.createdAt);
   var expiresMs = Date.parse(plan.expiresAt);
-  var used = p.getProperty('GMAIL_TRIAGE_APPROVAL_' + cardMessageId);
-  if (used && used !== operationId) throw triageErr_('approval', 'That approval was already used by another operation. Request a new one.');
 
   var card = triageDiscordGet_('/channels/' + channel + '/messages/' + cardMessageId);
   if (!card) throw triageErr_('approval', 'The approval card was not found in the approvals channel.');
   if (!card.author || card.author.id !== cardAuthor) throw triageErr_('approval', 'The approval card was not posted by the triage bot.');
+  // The bot's credential is not out of the agent's reach, so an edited card
+  // could carry an approval from one batch over to another. Edited cards never count.
+  if (card.edited_timestamp) throw triageErr_('approval', 'The approval card was edited after it was posted, so it no longer counts. Preview again.');
+  if (!(Date.parse(card.timestamp) >= createdMs - 1000)) throw triageErr_('approval', 'The approval card is older than this plan.');
   if (triageSha256_(String(card.content || '')) !== triageSha256_(triageCardText_(plan))) {
-    throw triageErr_('approval', 'The approval card does not match this plan (it was edited, or belongs to another batch). Nothing was changed.');
+    throw triageErr_('approval', 'The approval card does not match this plan (it belongs to another batch). Nothing was changed.');
   }
   var after = cardMessageId;
   for (var page = 0; page < 5; page++) {
@@ -794,7 +849,8 @@ function triageCheckApproval_(plan, cardMessageId, operationId) {
       if (ts > expiresMs) return { status: 'expired' };
       var ref = m.message_reference && m.message_reference.message_id;
       if (ref !== cardMessageId || !m.author || m.author.bot || approvers.indexOf(m.author.id) === -1) continue;
-      if (m.edited_timestamp && Date.parse(m.edited_timestamp) > expiresMs) continue;
+      // An edited reply could have said something else when it was first read; it does not count either way.
+      if (m.edited_timestamp) continue;
       if (TRIAGE_APPROVE.test(m.content || '')) return { status: 'approved', approverId: m.author.id, replyId: m.id, cardMessageId: cardMessageId, approvedAt: m.timestamp };
       if (TRIAGE_REJECT.test(m.content || '')) return { status: 'rejected', approverId: m.author.id, replyId: m.id };
     }
@@ -804,9 +860,19 @@ function triageCheckApproval_(plan, cardMessageId, operationId) {
   return { status: Date.now() > expiresMs ? 'expired' : 'waiting' };
 }
 
-// ---- apply -----------------------------------------------------------------------
+// ---- operation records -------------------------------------------------------------
+//
+// GMAIL_TRIAGE_OP_<operationId>: { digest, at, kind, undone?, items: { <messageId>: { a, r, h, u?, uh? } } }
+//   a / r  the labels this operation actually added / removed on that message (TRASH included)
+//   h      the message's historyId right after the change: undo proceeds only if nothing touched it since
+//   u      set once undone
+// GMAIL_TRIAGE_APPROVAL_<cardMessageId>: { op, at }  which operation spent that approval
+// Both are pruned after 35 days. A message changed by an operation is never changed again by a
+// retry of that operation, whatever its labels look like later.
 
 var TRIAGE_OP_SHAPE = /^[A-Za-z0-9_-]{8,64}$/;
+var TRIAGE_PROPERTY_LIMIT = 8500;
+var TRIAGE_STORE_SOFT_LIMIT = 400000;
 
 function triageLocked_(fn) {
   var lock = LockService.getScriptLock();
@@ -818,18 +884,44 @@ function triageLocked_(fn) {
   }
 }
 
-function triagePruneRecords_() {
+function triageReadRecord_(key) {
+  var raw = triageProps_().getProperty(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw triageErr_('conflict', 'The record ' + key + ' is damaged. Nothing was changed.');
+  }
+}
+
+function triageWriteRecord_(key, rec) {
+  var text = JSON.stringify(rec);
+  if (text.length > TRIAGE_PROPERTY_LIMIT) throw triageErr_('refused', 'The operation record is too large. Use a smaller batch.');
+  triageProps_().setProperty(key, text);
+}
+
+/** Drop records older than 35 days, then refuse new work if the store is still nearly full. */
+function triagePruneAndCheckStore_() {
   var p = triageProps_();
   var all = p.getProperties();
   var cutoff = Date.now() - 35 * TRIAGE_DAY_MS;
+  var size = 0;
   Object.keys(all).forEach(function (k) {
-    if (k.indexOf('GMAIL_TRIAGE_OP_') !== 0) return;
-    try {
-      if (Date.parse(JSON.parse(all[k]).at) < cutoff) p.deleteProperty(k);
-    } catch (e) {
-      p.deleteProperty(k);
+    if (k.indexOf('GMAIL_TRIAGE_OP_') === 0 || k.indexOf('GMAIL_TRIAGE_APPROVAL_') === 0) {
+      var at = NaN;
+      try {
+        at = Date.parse(JSON.parse(all[k]).at);
+      } catch (e) {
+        at = NaN;
+      }
+      if (isFinite(at) && at < cutoff) {
+        p.deleteProperty(k);
+        return;
+      }
     }
+    size += k.length + String(all[k]).length;
   });
+  if (size > TRIAGE_STORE_SOFT_LIMIT) throw triageErr_('disabled', 'The triage record store is nearly full (' + size + ' bytes). Nothing was changed. Old records clear after 35 days.');
 }
 
 function triageMutate_(item) {
@@ -848,6 +940,30 @@ function triageReached_(item, labels) {
   if (triageHas_(item.actions, 'untrash')) return !triageHas_(labels, 'TRASH');
   return item.add.every(function (l) { return triageHas_(labels, l); }) && item.remove.every(function (l) { return !triageHas_(labels, l); });
 }
+
+/**
+ * What this operation itself changed: only labels it asked for (or that Gmail's
+ * trash moves) and that really flipped. A label a person added during the
+ * change is never part of it, so undo never takes it away.
+ */
+function triageDelta_(item, before, after) {
+  var wantAdd = item.add.slice();
+  var wantRemove = item.remove.slice();
+  if (triageHas_(item.actions, 'trash')) {
+    wantAdd = ['TRASH'];
+    wantRemove = ['INBOX'];
+  }
+  if (triageHas_(item.actions, 'untrash')) {
+    wantAdd = [];
+    wantRemove = ['TRASH'];
+  }
+  return {
+    a: wantAdd.filter(function (l) { return !triageHas_(before, l) && triageHas_(after, l); }),
+    r: wantRemove.filter(function (l) { return triageHas_(before, l) && !triageHas_(after, l); }),
+  };
+}
+
+// ---- apply -----------------------------------------------------------------------
 
 function triageApply_(r) {
   var mode = triageMode_();
@@ -880,32 +996,40 @@ function triageApply_(r) {
     if (approvalActions.some(function (a) { return planActions.indexOf(a) === -1; })) {
       throw triageErr_('approval', 'The policy now needs approval for ' + approvalActions.join(', ') + ', which this plan did not ask for. Preview again.');
     }
-    approval = triageCheckApproval_(plan, r.cardMessageId, r.operationId);
-    if (approval.status !== 'approved') {
-      if (!dryRun || approval.status === 'rejected') {
-        var why = approval.status === 'waiting' ? 'is still waiting for the approver' : approval.status === 'expired' ? 'expired before it was approved' : 'was rejected by the approver';
-        throw triageErr_('approval', 'The approval ' + why + '. Nothing was changed.');
-      }
+    approval = triageCheckApproval_(plan, r.cardMessageId);
+    if (approval.status !== 'approved' && (!dryRun || approval.status === 'rejected')) {
+      var why = approval.status === 'waiting' ? 'is still waiting for the approver' : approval.status === 'expired' ? 'expired before it was approved' : 'was rejected by the approver';
+      throw triageErr_('approval', 'The approval ' + why + '. Nothing was changed.');
     }
   }
 
   return triageLocked_(function () {
     var p = triageProps_();
     var opKey = 'GMAIL_TRIAGE_OP_' + r.operationId;
-    var prior = p.getProperty(opKey);
-    if (prior) {
-      var rec = JSON.parse(prior);
-      if (rec.digest !== digest) throw triageErr_('conflict', 'operationId ' + r.operationId + ' was already used for a different plan.');
-      if (rec.undone) throw triageErr_('conflict', 'Operation ' + r.operationId + ' was undone. Preview again, and get a new approval if one is needed.');
+    var rec = triageReadRecord_(opKey);
+    if (rec && rec.digest !== digest) throw triageErr_('conflict', 'operationId ' + r.operationId + ' was already used for a different plan.');
+    if (rec && rec.undone) throw triageErr_('conflict', 'Operation ' + r.operationId + ' was undone. Preview again, and get a new approval if one is needed.');
+    var approvalKey = approval && approval.status === 'approved' ? 'GMAIL_TRIAGE_APPROVAL_' + approval.cardMessageId : null;
+    if (approvalKey) {
+      var binding = triageReadRecord_(approvalKey);
+      if (binding && binding.op !== r.operationId) throw triageErr_('approval', 'That approval was already used by another operation. Request a new one.');
     }
     if (!dryRun) {
-      triagePruneRecords_();
-      p.setProperty(opKey, JSON.stringify({ digest: digest, at: new Date().toISOString(), kind: 'apply' }));
-      if (approval) p.setProperty('GMAIL_TRIAGE_APPROVAL_' + approval.cardMessageId, r.operationId);
+      triagePruneAndCheckStore_();
+      if (!rec) rec = { digest: digest, at: new Date().toISOString(), kind: 'apply', items: {} };
+      triageWriteRecord_(opKey, rec);
+      if (approvalKey) triageWriteRecord_(approvalKey, { op: r.operationId, at: new Date().toISOString() });
     }
     var idx = triageLabelIndex_();
     var items = plan.items.map(function (item) {
-      var out = { messageId: item.messageId, threadId: item.threadId, actions: item.actions, add: item.add, remove: item.remove, before: item.before };
+      var out = { messageId: item.messageId, threadId: item.threadId, actions: item.actions, before: item.before };
+      var done = rec && rec.items && rec.items[item.messageId];
+      if (done) {
+        // Changed by this operation already: never again, whatever the labels say now.
+        out.outcome = 'already_applied';
+        out.changed = { added: done.a, removed: done.r };
+        return out;
+      }
       try {
         var msg = triageGetMessage_(item.messageId);
         if (!msg) {
@@ -914,14 +1038,15 @@ function triageApply_(r) {
         }
         var cur = triageSorted_(msg.labelIds);
         out.after = cur;
-        var trashLike = triageHas_(item.actions, 'trash') || triageHas_(item.actions, 'untrash');
-        if (triageSameSet_(cur, item.expect) || (trashLike && !triageSameSet_(cur, item.before) && triageReached_(item, cur))) {
-          out.outcome = 'already_applied';
-          return out;
-        }
-        if (!triageSameSet_(cur, item.before)) {
-          out.outcome = 'skipped_changed';
-          out.reason = 'Labels changed since the preview, most likely by a person. Left alone.';
+        var untouched = String(msg.historyId || '') === item.historyId && triageSameSet_(cur, item.before);
+        if (!untouched) {
+          if (triageSameSet_(cur, item.expect)) {
+            out.outcome = 'already_applied';
+            out.reason = 'The message already shows this change. Not recorded as changed by this operation, so undo will not reverse it.';
+          } else {
+            out.outcome = 'skipped_changed';
+            out.reason = 'The message changed since the preview, most likely by a person. Left alone.';
+          }
           return out;
         }
         var ev = triageEvaluate_(msg, item.wanted, idx, policy);
@@ -944,6 +1069,12 @@ function triageApply_(r) {
         triageMutate_(item);
         var reread = triageGetMessage_(item.messageId);
         out.after = triageSorted_(reread ? reread.labelIds : []);
+        var delta = triageDelta_(item, item.before, out.after);
+        if (delta.a.length || delta.r.length) {
+          rec.items[item.messageId] = { a: delta.a, r: delta.r, h: String((reread && reread.historyId) || '') };
+          triageWriteRecord_(opKey, rec);
+        }
+        out.changed = { added: delta.a, removed: delta.r };
         out.outcome = reread && triageReached_(item, out.after) ? 'applied' : 'failed_verify';
       } catch (e) {
         out.outcome = 'failed';
@@ -970,92 +1101,103 @@ function triageApply_(r) {
 
 // ---- undo ------------------------------------------------------------------------
 
+/**
+ * Reverses what an operation changed, from this script's own record of it, so
+ * a lost response or a retried apply cannot lose the ability to undo. Each
+ * message is put back only if nothing touched it since the change (same
+ * historyId), and only the labels that operation flipped are flipped back,
+ * under the same protections as a forward change.
+ */
 function triageUndo_(r) {
   var mode = triageMode_();
   if (mode === 'off') throw triageErr_('disabled', 'Triage is switched off (emergency stop). Nothing was changed.');
   var dryRun = r.dryRun !== false || mode !== 'live';
-  var receipt = r.receipt;
-  if (!receipt || receipt.kind !== 'receipt' || receipt.dryRun || !Array.isArray(receipt.items)) throw triageErr_('bad_request', 'A receipt from a live apply is required');
-  if (!triageVerifySig_(receipt, r.receiptSig)) throw triageErr_('refused', 'This receipt was not produced by this deployment, or it was modified.');
-  var mailbox = triageAssertMailbox_(r.expectedMailbox);
-  if (receipt.mailbox !== mailbox) throw triageErr_('wrong_mailbox', 'The receipt is for ' + receipt.mailbox + '. Nothing was changed.');
-  var policy = triagePolicy_();
-  if (Date.now() - Date.parse(receipt.at) > policy.undoDays * TRIAGE_DAY_MS) throw triageErr_('refused', 'This operation is older than ' + policy.undoDays + ' days and can no longer be undone safely.');
   if (typeof r.operationId !== 'string' || !TRIAGE_OP_SHAPE.test(r.operationId)) throw triageErr_('bad_request', 'operationId must be 8-64 letters, digits, - or _');
+  var mailbox = triageAssertMailbox_(r.expectedMailbox);
+  var policy = triagePolicy_();
+  var opKey = 'GMAIL_TRIAGE_OP_' + r.operationId;
 
   return triageLocked_(function () {
-    var p = triageProps_();
-    var opKey = 'GMAIL_TRIAGE_OP_' + r.operationId;
-    var digest = triageSha256_(triageCanonical_(receipt));
-    var prior = p.getProperty(opKey);
-    if (prior && JSON.parse(prior).digest !== digest) throw triageErr_('conflict', 'operationId ' + r.operationId + ' was already used for something else.');
-    if (!dryRun) {
-      p.setProperty(opKey, JSON.stringify({ digest: digest, at: new Date().toISOString(), kind: 'undo' }));
-      // The undone plan cannot be applied again under its old approval.
-      var origKey = 'GMAIL_TRIAGE_OP_' + receipt.operationId;
-      var orig = p.getProperty(origKey);
-      var origRec = orig ? JSON.parse(orig) : { digest: receipt.digest, at: receipt.at, kind: 'apply' };
-      origRec.undone = true;
-      p.setProperty(origKey, JSON.stringify(origRec));
-    }
-    var items = receipt.items.map(function (item) {
-      var out = { messageId: item.messageId, threadId: item.threadId, actions: item.actions, restoreTo: item.before };
-      if (item.outcome !== 'applied') {
-        out.outcome = 'not_applied_originally';
+    var rec = triageReadRecord_(opKey);
+    if (!rec || rec.kind !== 'apply') throw triageErr_('not_found', 'No record of operation ' + r.operationId + ' (never applied, or older than 35 days).');
+    if (Date.now() - Date.parse(rec.at) > policy.undoDays * TRIAGE_DAY_MS) throw triageErr_('refused', 'This operation is older than ' + policy.undoDays + ' days and can no longer be undone safely.');
+    var idx = triageLabelIndex_();
+    var anyUndone = false;
+    var items = Object.keys(rec.items || {}).map(function (id) {
+      var d = rec.items[id];
+      var out = { messageId: id, changed: { added: d.a, removed: d.r } };
+      if (d.u) {
+        out.outcome = 'already_undone';
         return out;
       }
-      // Only labels this operation changed may be put back.
-      var touched = triageSorted_(item.before.filter(function (l) { return !triageHas_(item.after, l); }).concat(item.after.filter(function (l) { return !triageHas_(item.before, l); })));
       try {
-        var msg = triageGetMessage_(item.messageId);
+        var msg = triageGetMessage_(id);
         if (!msg) {
           out.outcome = 'not_found';
           return out;
         }
         var cur = triageSorted_(msg.labelIds);
         out.before = cur;
-        if (triageSameSet_(cur, item.before)) {
-          out.outcome = 'already_undone';
-          return out;
-        }
-        if (!triageSameSet_(cur, item.after)) {
+        if (String(msg.historyId || '') !== d.h) {
           out.outcome = 'skipped_changed';
           out.reason = 'The message changed after the operation, most likely by a person. Left alone.';
           return out;
         }
-        if (triageHas_(item.before, 'TRASH') && !triageHas_(cur, 'TRASH')) {
+        var add = d.r.slice();
+        var remove = d.a.slice();
+        if (triageHas_(add, 'TRASH')) {
           out.outcome = 'needs_approval';
           out.reason = 'Undoing this would move the message back to Trash, which needs an approved trash batch.';
           return out;
         }
         if (triageHas_(cur, 'DRAFT')) {
           out.outcome = 'refused';
+          out.reason = 'This is a draft. Triage never changes drafts.';
+          return out;
+        }
+        if (triageHas_(cur, 'STARRED') && triageHas_(remove, 'INBOX')) {
+          out.outcome = 'refused';
+          out.reason = 'The message is starred; triage never takes a starred message out of the Inbox.';
+          return out;
+        }
+        var drafty = remove.filter(function (l) { return triageIsDraftRelated_(idx.byId[l]); });
+        if (drafty.length) {
+          out.outcome = 'refused';
+          out.reason = 'Undo would remove a draft-related label.';
           return out;
         }
         if (dryRun) {
           out.outcome = 'would_undo';
           return out;
         }
-        if (triageHas_(cur, 'TRASH') && !triageHas_(item.before, 'TRASH')) {
-          Gmail.Users.Messages.untrash('me', item.messageId);
-          var mid = triageGetMessage_(item.messageId);
-          cur = triageSorted_(mid ? mid.labelIds : []);
+        if (triageHas_(remove, 'TRASH')) {
+          Gmail.Users.Messages.untrash('me', id);
+          remove = remove.filter(function (l) { return l !== 'TRASH'; });
         }
-        var add = item.before.filter(function (l) { return !triageHas_(cur, l) && triageHas_(touched, l) && l !== 'TRASH'; });
-        var remove = cur.filter(function (l) { return !triageHas_(item.before, l) && triageHas_(touched, l) && l !== 'TRASH'; });
-        if (add.length || remove.length) Gmail.Users.Messages.modify({ addLabelIds: add, removeLabelIds: remove }, 'me', item.messageId);
-        var reread = triageGetMessage_(item.messageId);
+        if (add.length || remove.length) Gmail.Users.Messages.modify({ addLabelIds: add, removeLabelIds: remove }, 'me', id);
+        var reread = triageGetMessage_(id);
         out.after = triageSorted_(reread ? reread.labelIds : []);
-        var ok = touched.every(function (l) { return triageHas_(item.before, l) === triageHas_(out.after, l); });
+        var ok = d.r.every(function (l) { return triageHas_(out.after, l); }) && d.a.every(function (l) { return !triageHas_(out.after, l); });
         out.outcome = ok ? 'undone' : 'failed_verify';
+        if (ok) {
+          d.u = true;
+          d.uh = String((reread && reread.historyId) || '');
+          anyUndone = true;
+          triageWriteRecord_(opKey, rec);
+        }
       } catch (e) {
         out.outcome = 'failed';
         out.error = '[' + triageErrorKind_(e) + '] ' + triageClean_(String((e && e.message) || e), 200);
       }
       return out;
     });
-    var undo = { v: 1, kind: 'undo', operationId: r.operationId, undoOf: receipt.operationId, mailbox: mailbox, dryRun: dryRun, at: new Date().toISOString(), items: items };
-    console.log('gmail-triage undo ' + r.operationId + ' of ' + receipt.operationId + (dryRun ? ' (dry run)' : '') + ': ' + items.map(function (i) { return i.messageId + '=' + i.outcome; }).join(' '));
+    if (!dryRun && (anyUndone || items.some(function (i) { return i.outcome === 'already_undone'; }))) {
+      // The undone plan cannot be applied again under its old approval.
+      rec.undone = true;
+      triageWriteRecord_(opKey, rec);
+    }
+    var undo = { v: 1, kind: 'undo', undoOf: r.operationId, mailbox: mailbox, dryRun: dryRun, at: new Date().toISOString(), items: items };
+    console.log('gmail-triage undo of ' + r.operationId + (dryRun ? ' (dry run)' : '') + ': ' + items.map(function (i) { return i.messageId + '=' + i.outcome; }).join(' '));
     return { undo: undo, undoSig: dryRun ? null : triageSign_(undo), mode: mode, dryRun: dryRun };
   });
 }

@@ -60,7 +60,7 @@ act on it.
 | `gmail_untrash` | `messageIds[]`, `dryRun?`, `rule?` | Removes `TRASH`. |
 | `gmail_triage_preview` | `actions[]` of `{messageId, action, addLabels?, removeLabels?}`, `rule?`, `requestApproval?` | `action` is one of `modifyLabels`, `markRead`, `markUnread`, `archive`, `restoreInbox`, `removeFromSpam`, `trash`, `untrash`. Returns, for each message, the status (`will_change`, `no_change`, `refused` or `not_found`), the before and after labels, the reason and any protection. Also returns a `planId`, and posts the approval card when one is needed. |
 | `gmail_triage_apply` | `planId`, `dryRun?` | Returns a receipt for each message. Outcomes are `applied`, `already_applied`, `skipped_changed`, `skipped_thread_new_reply`, `refused`, `not_found`, `failed`, `failed_verify` and `would_apply`, plus the `operationId`. |
-| `gmail_triage_undo` | `operationId`, `dryRun?` | Outcomes are `undone`, `already_undone`, `skipped_changed`, `needs_approval`, `failed` and `would_undo`. |
+| `gmail_triage_undo` | `operationId`, `dryRun?` | Undoes from the script's own record. Outcomes are `undone`, `already_undone`, `skipped_changed`, `needs_approval`, `refused`, `failed` and `would_undo`. |
 
 Exact JSON schemas come from `tools/list` (zod in `src/mcp/triage-server.ts`). Message ids must
 match `^[A-Za-z0-9_-]{6,64}$`. A plan id is `plan-` followed by 24 hex characters. An operation
@@ -71,15 +71,18 @@ id is `op-` followed by 32 hex characters.
 1. **Preview.** The script reads each message and works out exactly what would change. It
    refuses or skips anything a rule forbids, then signs the plan with a key that never leaves
    Script Properties. The plan covers the mailbox, the message ids, the actions, each message's
-   labels at review time, the newest message date in the conversation (for trash) and an
-   expiry.
+   labels and `historyId` at review time, the newest message date in the conversation (for
+   trash) and an expiry.
 2. **Approval** (trash, Spam removal, and anything else the policy marks):
    - The card text is built by the script from the signed plan, so the approver sees exactly
      what will change.
    - The MCP server posts it unchanged to the approvals channel, as the SamBot bot.
    - The script then reads Discord itself. An approval counts only if all of these hold:
      - the card is the exact text for this plan, posted by the configured bot in the configured
-       channel;
+       channel, after the plan was made;
+     - the card was never edited (Sam could in principle use the bot's credential to edit a card,
+       so an edited card never counts);
+     - the approving reply was never edited;
      - the approval is a Discord **reply to that card**, saying `approve`, from a configured
        approver, made before the plan expired;
      - the approval has not already been used by another operation.
@@ -92,17 +95,31 @@ id is `op-` followed by 32 hex characters.
    Then, one message at a time, it:
    - reads the message again;
    - reports `already_applied` if the change is already there, so a retry is safe;
-   - skips the message if its labels changed since the preview, because a person did something
-     to it;
+   - skips the message if anything changed since the preview, because a person did something to
+     it. It compares the `historyId`, so even a change that was made and then reversed counts;
    - checks the rules again on the current state;
    - for trash, skips the message if a newer message arrived in the conversation;
    - makes the change and reads Gmail back to verify it.
 
    A failure on one message does not stop the others. Retrying the same plan finishes the job.
-4. **Receipt and undo.** The receipt is signed. Undo reverses only the labels that operation
-   changed, and skips any message a person changed afterwards. Undoing a restore-from-Trash
-   would re-trash the message, so it is refused and needs a new approved trash batch. After an
-   undo, the old plan and approval cannot be applied again.
+4. **Receipt and undo.**
+   - **The script keeps its own record.** For each operation (`GMAIL_TRIAGE_OP_<id>`, kept 35
+     days) it records, per message, the labels it actually flipped and the message's `historyId`
+     right after the change.
+   - **Retries.** A message in that record is never changed again by a retry, whatever its labels
+     look like later. So if Jason pulls a message back out of Trash, a retry does not re-trash
+     it.
+   - **Undo needs only the operation id.** It works from the script's record, so a lost
+     response, a retry or a missing file on the box does not lose it.
+   - **What undo will put back.** Undo flips back only the labels the operation flipped, so a
+     label a person added in the meantime stays. It skips any message whose `historyId` moved
+     since the change.
+   - **Same protections as a forward change.** Undo will not archive a starred message or remove
+     a draft-related label.
+   - **No re-trashing.** Undoing a restore-from-Trash would re-trash the message, so it is
+     refused and needs a new approved trash batch.
+   - **No re-applying.** After an undo, the old plan and approval cannot be applied again.
+   - **The receipt** returned to the box is signed by the script, for the audit trail.
 5. **Audit.** The box writes one line per message to `.gmail-sim/triage/audit.jsonl` (owner-only)
    with:
    - the operation id, time, message and thread id, and actions;
@@ -115,15 +132,25 @@ id is `op-` followed by 32 hex characters.
 ## Protections (default, Apps Script side)
 
 - **Drafts:** a message with `DRAFT` is refused for every action. User labels with "draft" in
-  their name are never removed.
+  their name are never added or removed.
 - **Starred:** never archived or trashed. `STARRED` and `IMPORTANT` are never changed.
-- **Never trashed:**
-  - Financial mail: sender or subject matching invoice, receipt, payment, payroll, bank,
-    statement, tax, IRS, 1099, W-2, wire, ACH, refund, billing, QuickBooks, Stripe, PayPal,
-    loan, mortgage and similar.
-  - Legal mail: contract, agreement, attorney, court, subpoena, NDA, DocuSign, "signature
-    requested", "notice of" and similar.
-  - Personal mail: Gmail's Personal category, plus any configured senders and labels.
+- **Trash fails closed.** A message can be trashed only if it is clearly bulk or automated and
+  nothing marks it as protected:
+  - **Bulk or automated** means it has a `List-Unsubscribe` or `List-Id` header, a `Precedence`
+    of bulk, list or junk, or an `Auto-Submitted` header, or Gmail filed it in Spam, Promotions,
+    Social or Forums. Anything else is refused as `not-bulk`.
+  - **Financial** mail is never trashed: the sender, subject or snippet matches invoice,
+    receipt, payment, payroll, bank, statement, tax, IRS, 1099, W-2, wire, ACH, refund, billing,
+    QuickBooks, Stripe, PayPal, loan, mortgage and similar; or the body or an attachment name
+    matches a narrower set (invoice, account statement, tax form, 1099, W-2, payroll, wire
+    transfer, account or routing number, amount due, past due, remittance).
+  - **Legal** mail is never trashed: the sender, subject or snippet matches contract, agreement,
+    attorney, court, subpoena, NDA, DocuSign, "signature requested", "notice of" and similar; or
+    the body or an attachment name matches contract, agreement, subpoena, attorney, lawsuit,
+    court, NDA or DocuSign.
+  - **Personal** mail is never trashed: Gmail's Personal category, plus any configured senders
+    and labels.
+  - **Any message with an attachment** is never trashed.
 
   Protected mail can still be labelled or archived, which loses nothing.
 - **Extending the protections:** add to them with `GMAIL_TRIAGE_PROTECTION`. The defaults cannot
@@ -150,7 +177,7 @@ and the box cannot undo it.
 | `GMAIL_TRIAGE_DISCORD_CARD_AUTHOR_ID` | The user id of the bot that posts cards (SamBot). |
 | `GMAIL_TRIAGE_CATALINA_DISCORD_ID` | Catalina's Discord user id. |
 | `GMAIL_TRIAGE_APPROVERS` | Optional, for example `{"removeFromSpam":["<catalina>","<jason>"],"default":["<catalina>"]}`. Trash ignores this during the evaluation. |
-| `GMAIL_TRIAGE_POLICY` | Optional, for example `{"requireApproval":{"archive":true},"maxBatch":30,"maxApprovalBatch":10,"labelAllowlist":["Triage/","Newsletters"],"approvalTtlHours":24,"undoDays":25}`. Hard ceilings: batch 100, approval batch 20, time to live 72 hours, undo 29 days. Trash always needs approval. |
+| `GMAIL_TRIAGE_POLICY` | Optional, for example `{"requireApproval":{"archive":true},"maxBatch":30,"maxApprovalBatch":10,"labelAllowlist":["Triage/","Newsletters"],"approvalTtlHours":24,"undoDays":25}`. Hard ceilings: batch 60 (the operation record must fit one Script Property), approval batch 20, time to live 72 hours, undo 29 days. Trash always needs approval. |
 | `GMAIL_TRIAGE_PROTECTION` | Optional. Adds protections (regex strings and lists); it cannot remove the defaults. |
 | `GMAIL_TRIAGE_QUERY_SCOPE` | Optional Gmail terms ANDed into every search. |
 
@@ -247,7 +274,7 @@ The consent screen names the project, so check it is **gmail-triage**.
 ## Tests (all synthetic, offline)
 
 `tests/triage-endpoint.test.ts` runs the real Apps Script files in a VM against a fake Gmail and
-a fake Discord (48 tests). `tests/triage-mcp.test.ts` drives the MCP server end to end
+a fake Discord (60 tests). `tests/triage-mcp.test.ts` drives the MCP server end to end
 (9 tests). They cover:
 
 - wrong mailbox, both in the request and in the account the script runs as;
@@ -264,9 +291,23 @@ a fake Discord (48 tests). `tests/triage-mcp.test.ts` drives the MCP server end 
 - financial, legal and personal protection, including protection that can be added to but not
   removed;
 - partial batch failures followed by a retry, and a message deleted in the meantime;
-- undo and restoration: archive, read and labels, trash back to the inbox, skipping a message
-  changed by a person, refusing an undo that would re-trash, refusing a forged receipt, and the
-  emergency stop;
+- undo and restoration:
+  - archive, read and labels, and trash back to the inbox;
+  - skipping a message a person changed afterwards;
+  - keeping a label a person added mid-change;
+  - refusing to archive a now-starred message;
+  - refusing an undo that would re-trash;
+  - undo from the script's record after a lost response and a retry;
+  - unknown or dry-run operations;
+  - the emergency stop;
+- review regressions:
+  - edited cards and edited replies;
+  - a card older than the plan;
+  - no re-trash after a person restores a message;
+  - a change that was made and then reversed;
+  - body and attachment protection;
+  - the not-bulk rule;
+  - record pruning and the full-store refusal;
 - prompt injection in a received email: it changes nothing, Markdown and mentions are escaped on
   the card, protected words still protect, and control and direction characters are stripped;
 - tampered plans, the label allowlist, batch limits, read-only tokens, the absence of any send,
@@ -284,9 +325,15 @@ a fake Discord (48 tests). `tests/triage-mcp.test.ts` drives the MCP server end 
 - **A short race window.** A person could change a message in the gap between the recheck and
   Gmail's update. The apply then verifies the result and reports it, but the change has already
   been made.
-- **Protection uses keywords.** It is conservative: it over-protects, so some junk that mentions
-  "receipt" cannot be trashed. It is not a guarantee: a financial email with none of the words
-  and outside the Personal category is not protected. Approval is the second line of defence.
+- **Protection uses keywords.** It reads the sender, subject, snippet, body text and attachment
+  names, and trash fails closed (bulk mail only), so it over-protects: some promotions that
+  mention a protected word cannot be trashed. It is not a guarantee: bulk mail that is financial
+  without using any of the words can still be trashed. Approval is the second line of defence.
+- **Crash between a change and its record.** If the script stops after changing a message but
+  before recording it, a retry reports `already_applied` but the change is not in the record, so
+  undo cannot reverse it. Restore it in Gmail instead (Trash keeps it for 30 days).
+- **Record storage.** The script refuses new changes when its record store passes about 400 KB,
+  and old records clear after 35 days. Heavy use could hit this.
 - **Plans wait for one approval.** Expiry is 24 hours by default, so a card left unanswered
   needs a new preview after that.
 - **Undo is limited to 25 days**, because Gmail empties Trash after 30.

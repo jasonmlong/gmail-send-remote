@@ -24,6 +24,10 @@ export interface FakeMsg {
   subject: string;
   snippet: string;
   date: number;
+  history: number;
+  headers: Record<string, string>;
+  body: string;
+  attachments: string[];
 }
 
 export class FakeGmail {
@@ -48,12 +52,26 @@ export class FakeGmail {
   failModify = new Set<string>();
   failGet = new Set<string>();
   calls: string[] = [];
+  history = 1000;
+  /** Runs right after a change lands and before the script rereads: a person acting in the gap. */
+  afterChange: ((id: string) => void) | null = null;
   lastList: Record<string, unknown> | null = null;
 
-  add(threadId: string, labels: string[], from: string, subject: string, snippet = 'hello', date = Date.UTC(2026, 11, 1)): string {
+  add(threadId: string, labels: string[], from: string, subject: string, snippet = 'hello', date = Date.UTC(2026, 11, 1), extra: { headers?: Record<string, string>; body?: string; attachments?: string[] } = {}): string {
     const id = 'm' + (this.seq++).toString(16).padStart(15, '0');
-    this.msgs.set(id, { id, threadId, labels: new Set(labels), from, subject, snippet, date });
+    this.msgs.set(id, { id, threadId, labels: new Set(labels), from, subject, snippet, date, history: ++this.history, headers: extra.headers ?? {}, body: extra.body ?? 'Hello there.', attachments: extra.attachments ?? [] });
     return id;
+  }
+  /** What a person does in Gmail: change labels, which moves the message's historyId. */
+  touch(id: string, add: string[] = [], remove: string[] = []): void {
+    const m = this.msgs.get(id)!;
+    for (const l of add) m.labels.add(l);
+    for (const l of remove) m.labels.delete(l);
+    m.history = ++this.history;
+  }
+  private changed(m: FakeMsg): void {
+    m.history = ++this.history;
+    if (this.afterChange) this.afterChange(m.id);
   }
   labelsOf(id: string): string[] {
     return [...this.msgs.get(id)!.labels].sort();
@@ -61,16 +79,18 @@ export class FakeGmail {
   private notFound(): never {
     throw new Error('API call to gmail.users.messages.get failed with error: Requested entity was not found. (404)');
   }
-  private resource(m: FakeMsg) {
-    return {
-      id: m.id,
-      threadId: m.threadId,
-      labelIds: [...m.labels],
-      snippet: m.snippet,
-      internalDate: String(m.date),
-      historyId: '1',
-      payload: { headers: [{ name: 'From', value: m.from }, { name: 'Subject', value: m.subject }, { name: 'Date', value: new Date(m.date).toUTCString() }] },
-    };
+  private resource(m: FakeMsg, full = false) {
+    const headers = [{ name: 'From', value: m.from }, { name: 'Subject', value: m.subject }, { name: 'Date', value: new Date(m.date).toUTCString() }];
+    if (full) for (const [name, value] of Object.entries(m.headers)) headers.push({ name, value });
+    const payload: Record<string, unknown> = { headers };
+    if (full) {
+      payload.mimeType = 'multipart/mixed';
+      payload.parts = [
+        { mimeType: 'text/plain', filename: '', body: { data: Buffer.from(m.body, 'utf8').toString('base64url') } },
+        ...m.attachments.map((f) => ({ mimeType: 'application/pdf', filename: f, body: { attachmentId: 'att-' + f } })),
+      ];
+    }
+    return { id: m.id, threadId: m.threadId, labelIds: [...m.labels], snippet: m.snippet, internalDate: String(m.date), historyId: String(m.history), payload };
   }
   service() {
     const g = this;
@@ -99,12 +119,12 @@ export class FakeGmail {
             const page = all.slice(from, from + size);
             return { messages: page.map((m) => ({ id: m.id, threadId: m.threadId })), nextPageToken: from + size < all.length ? String(from + size) : undefined, resultSizeEstimate: all.length };
           },
-          get: (_u: string, id: string) => {
+          get: (_u: string, id: string, o?: { format?: string }) => {
             g.calls.push('get:' + id);
             if (g.failGet.has(id)) throw new Error('Backend Error (500)');
             const m = g.msgs.get(id);
             if (!m) g.notFound();
-            return g.resource(m);
+            return g.resource(m, o?.format === 'full');
           },
           modify: (res: { addLabelIds?: string[]; removeLabelIds?: string[] }, _u: string, id: string) => {
             g.calls.push('modify:' + id);
@@ -113,6 +133,7 @@ export class FakeGmail {
             if (!m) g.notFound();
             for (const l of res.addLabelIds ?? []) m.labels.add(l);
             for (const l of res.removeLabelIds ?? []) m.labels.delete(l);
+            g.changed(m);
             return g.resource(m);
           },
           trash: (_u: string, id: string) => {
@@ -121,6 +142,7 @@ export class FakeGmail {
             if (!m) g.notFound();
             m.labels.add('TRASH');
             m.labels.delete('INBOX');
+            g.changed(m);
             return g.resource(m);
           },
           untrash: (_u: string, id: string) => {
@@ -128,6 +150,7 @@ export class FakeGmail {
             const m = g.msgs.get(id);
             if (!m) g.notFound();
             m.labels.delete('TRASH');
+            g.changed(m);
             return g.resource(m);
           },
           remove: () => {
@@ -175,6 +198,11 @@ export class FakeDiscord {
     const id = String(this.seq++);
     this.msgs.push({ id, channel_id: opts.channel ?? CHANNEL, author: { id: author, bot: opts.bot }, content, timestamp: (opts.at ?? new Date()).toISOString(), edited_timestamp: null, message_reference: opts.replyTo ? { message_id: opts.replyTo } : undefined });
     return id;
+  }
+  edit(id: string, content?: string): void {
+    const m = this.msgs.find((x) => x.id === id)!;
+    if (content !== undefined) m.content = content;
+    m.edited_timestamp = new Date().toISOString();
   }
   card(content: string): string {
     return this.post(BOT, content, { bot: true });
@@ -232,6 +260,8 @@ export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, s
       getUuid: () => `${(uuid++).toString(16).padStart(8, '0')}-2222-3333-4444-555555555555`,
       computeDigest: (_a: string, v: unknown) => Array.from(createHash('sha256').update(toBuf(v)).digest()),
       computeHmacSha256Signature: (v: string, k: string) => Array.from(createHmac('sha256', k).update(v).digest()),
+      base64DecodeWebSafe: (s: string) => Array.from(Buffer.from(s, 'base64url')).map((b) => (b > 127 ? b - 256 : b)),
+      newBlob: (bytes: number[]) => ({ getDataAsString: () => Buffer.from(bytes.map((b) => b & 0xff)).toString('utf8') }),
       DigestAlgorithm: { SHA_256: 'SHA_256' },
       Charset: { UTF_8: 'utf8' },
     },

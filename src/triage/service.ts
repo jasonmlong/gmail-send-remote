@@ -58,7 +58,7 @@ interface ReceiptItem {
   actions?: string[];
   before?: string[];
   after?: string[];
-  restoreTo?: string[];
+  changed?: { added: string[]; removed: string[] };
   outcome: string;
   reason?: string;
   error?: string;
@@ -79,7 +79,7 @@ interface ApplyResult {
   approvalStatus: string;
 }
 interface UndoResult {
-  undo: Receipt & { undoOf: string };
+  undo: Receipt & { undoOf: string; at: string };
   undoSig: string | null;
   mode: string;
   dryRun: boolean;
@@ -203,19 +203,19 @@ export class TriageService {
       approvalStatus: res.approvalStatus,
       approval: r.approval,
       outcomes: counts(r.items),
-      items: r.items.map((i) => ({ messageId: i.messageId, actions: i.actions, outcome: i.outcome, reason: i.reason, error: i.error })),
+      items: r.items.map((i) => ({ messageId: i.messageId, actions: i.actions, outcome: i.outcome, changed: i.changed, reason: i.reason, error: i.error })),
       undo: !res.dryRun ? `gmail_triage_undo with operationId ${operationId}` : undefined,
     };
   }
 
+  /** Undo works from the Apps Script's own record of the operation, so it does not depend on this host's files. */
   async undo(operationId: string, opts: { dryRun?: boolean } = {}) {
-    const saved = this.store.loadReceipt<{ receipt: Receipt; receiptSig: string; planId: string; code: string }>(operationId);
-    if (!saved) throw new Error(`[not_found] No receipt for operation ${operationId} on this host.`);
+    const saved = this.store.loadReceipt<{ planId: string; code: string }>(operationId);
     const askedDry = opts.dryRun !== false;
     const dryRun = askedDry || !this.cfg.writeEnabled;
-    const undoId = 'undo-' + createHash('sha256').update(operationId).digest('hex').slice(0, 32);
-    const res = await this.client.call<UndoResult>('undo', { expectedMailbox: this.cfg.mailbox, receipt: saved.receipt, receiptSig: saved.receiptSig, operationId: undoId, dryRun });
+    const res = await this.client.call<UndoResult>('undo', { expectedMailbox: this.cfg.mailbox, operationId, dryRun });
     const u = res.undo;
+    const undoId = 'undo-' + createHash('sha256').update(operationId + (res.dryRun ? ':dry' : '') + ':' + u.at).digest('hex').slice(0, 32);
     if (!res.dryRun) this.store.saveUndo(undoId, { undo: u, undoSig: res.undoSig });
     this.store.audit(
       u.items.map<AuditEntry>((i) => ({
@@ -224,12 +224,10 @@ export class TriageService {
         dryRun: res.dryRun,
         operationId: undoId,
         undoOf: operationId,
-        planId: saved.planId,
-        code: saved.code,
+        planId: saved?.planId,
+        code: saved?.code,
         mailbox: u.mailbox,
         messageId: i.messageId,
-        threadId: i.threadId,
-        actions: i.actions,
         previousState: i.before,
         resultingState: i.after,
         outcome: i.outcome,
@@ -237,12 +235,11 @@ export class TriageService {
       })),
     );
     return {
-      operationId: undoId,
       undoOf: operationId,
       dryRun: res.dryRun,
       note: this.writeNote(askedDry) ?? (res.dryRun && !askedDry ? 'The deployment is in dry-run mode, so nothing changed.' : undefined),
       outcomes: counts(u.items),
-      items: u.items.map((i) => ({ messageId: i.messageId, outcome: i.outcome, reason: i.reason, error: i.error })),
+      items: u.items.map((i) => ({ messageId: i.messageId, outcome: i.outcome, changed: i.changed, reason: i.reason, error: i.error })),
     };
   }
 

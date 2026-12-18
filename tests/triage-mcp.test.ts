@@ -144,7 +144,7 @@ describe('gmail-triage MCP server', () => {
   it('trash: posts the card, waits for Catalina, applies once, and a retry does not trash twice', async () => {
     const { call } = await connect(cfgWith());
     const t = await call('gmail_trash', { messageIds: [promo, invoice], dryRun: false, rule: 'old promotions' });
-    expect(t.json.results.find((x: { messageId: string }) => x.messageId === invoice)).toMatchObject({ status: 'refused', protectedReasons: ['financial'] });
+    expect(t.json.results.find((x: { messageId: string }) => x.messageId === invoice)).toMatchObject({ status: 'refused', protectedReasons: expect.arrayContaining(['financial']) });
     expect(t.json.approval.status).toBe('card_posted_waiting_for_approver');
     expect(cardsPosted).toHaveLength(1);
     expect(cardsPosted[0]).toContain('Move to Trash (1)');
