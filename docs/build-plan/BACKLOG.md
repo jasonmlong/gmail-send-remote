@@ -189,3 +189,15 @@ Sam could see Jason's half-written reply in a thread (get_thread) but list_draft
 - [x] T13.9 `diagnoseDraft` read-only action: Gmail lookup result, ownership record, property-store size (`apps-script/GmailAdapter.js`)
 - [x] T13.10 Deployed 2026-12-18 as version 4 of the box deployment (project "gmail-send (openclaw)"), `enableHumanDraftEdit` run, box `.env` `GMAIL_SEND_ALLOW_HUMAN_DRAFT_EDIT=1`. Live test on three drafts addressed to the owner: hand-written reply (with attachment) and new-message drafts revised in place (same id, one draft per thread, lists/bold/link, quote, signature once, attachment kept); `update_draft` refused on both and on a gmail-send draft edited in Gmail (`human-edited`); `[not_found]` for a missing id
 - [x] T13.11 Not a lost record: `diagnoseDraft` shows the record intact and Gmail answering not-found because the owner SENT that draft at 22:51 UTC (message 1a28633be9339f5e). Sending turns a draft into a message, so its draft id stops resolving
+## E14 Inbox triage for Sam (2026-12-18, gmail-triage 0.1.0)
+
+Sam (agent `main`) triages jason@tangentsolutions.net: labels, read state, archive, Spam false positives, Trash, undo. Separate Apps Script project (`apps-script-triage/`, `gmail.modify` only) holds every rule; separate MCP server `gmail-triage` (`src/mcp/triage-server.ts`) shown to Sam only. The drafting project and server are unchanged. Design, schemas, OAuth, deploy, rollback: `docs/INBOX-TRIAGE.md`. Tests: `tests/triage-endpoint.test.ts`, `tests/triage-mcp.test.ts`.
+
+- [x] T14.1 Apps Script triage engine: pinned mailbox, signed plans, message-level modify/trash/untrash only, recheck and skip on human change, verify by reread, signed receipts, undo, emergency off / dry-run / live modes, batch limits
+- [x] T14.2 Approvals checked by the Apps Script on Discord: exact card text from the signed plan, posted by the bot, reply from an approver, before expiry, single use; Catalina only for trash in the 14-day evaluation; trash approval cannot be turned off by a setting
+- [x] T14.3 Protections: drafts untouched, draft-related labels never removed, starred never archived or trashed, financial/legal/personal never trashed, label allowlist
+- [x] T14.4 MCP server `gmail-triage`: 14 tools, Sam-only caller check, host write switch, approval card posting, plans/receipts/audit log without email content
+- [x] T14.5 Synthetic tests for every scenario in the brief (57 new; 255 total)
+- [ ] T14.6 Create the Apps Script project, consent, mint token, Discord ids, deploy (Jason; docs/INBOX-TRIAGE.md steps 1-6)
+- [ ] T14.7 Box install and `register.sh` (csuite-infra `scripts/gmail-triage/`), then dry-run checks against the real mailbox
+- [ ] T14.8 Inbox triage skill for Sam (Jason approves separately in OpenClaw)
