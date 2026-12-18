@@ -3,6 +3,7 @@
  * triage brief runs against a synthetic mailbox and a synthetic Discord.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { BOT, CATALINA, FakeDiscord, FakeGmail, JASON, makeTriage, ME, STRANGER } from './triage-fakes.js';
 
 type Api = ReturnType<typeof makeTriage>;
@@ -111,6 +112,27 @@ describe('switches', () => {
     const ro = api.logs.map((l) => l.trim()).filter((l) => /^[0-9a-f]{64}$/.test(l)).pop()!;
     expect(api.post({ action: 'preview', expectedMailbox: ME, actions: [{ messageId: promo, action: 'archive' }] }, ro).error).toMatch(/^\[permission\]/);
     expect(api.post({ action: 'search', expectedMailbox: ME, query: 'x' }, ro).ok).toBe(true);
+  });
+
+  it('a token made on the box is registered from its hash alone, once', () => {
+    const boxToken = 'ab'.repeat(32);
+    const hash = createHash('sha256').update(boxToken).digest('hex');
+    // The harness already holds a live "openclaw-triage" token, so the label is refused until it is revoked.
+    api.props.GMAIL_TRIAGE_PENDING_TOKEN_HASH = hash;
+    expect(() => api.run('registerTriageTokenHash')).toThrow(/already labelled/);
+    api.run('revokeTriageToken');
+    expect(api.post({ action: 'status' }).error).toBe('Unauthorized');
+    api.run('registerTriageTokenHash');
+    expect(api.props.GMAIL_TRIAGE_PENDING_TOKEN_HASH).toBeUndefined();
+    expect(api.logs.join('\n')).not.toContain(boxToken);
+    expect(api.post({ action: 'search', expectedMailbox: ME, query: 'x' }, boxToken).ok).toBe(true);
+    // A bad or reused hash changes nothing.
+    api.props.GMAIL_TRIAGE_PENDING_TOKEN_HASH = 'not-a-hash';
+    expect(() => api.run('registerTriageTokenHash')).toThrow(/64-hex/);
+    api.run('revokeTriageToken');
+    api.props.GMAIL_TRIAGE_PENDING_TOKEN_HASH = hash;
+    expect(() => api.run('registerTriageTokenHash')).toThrow(/registered before/);
+    expect(api.post({ action: 'status' }, boxToken).error).toBe('Unauthorized');
   });
 
   it('there is no action for sending, deleting, filters, forwarding or settings', () => {

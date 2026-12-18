@@ -228,9 +228,16 @@ The consent screen names the project, so check it is **gmail-triage**.
    - Services: the manifest already enables the Gmail advanced service. Confirm it is listed.
 3. **Authorize and pin the mailbox.** Run `setupTriage()` and approve the consent screen. It pins
    the mailbox and leaves the mode at **dry-run**.
-4. **Mint the token.** Run `mintTriageToken()` and copy the 64-hex token from the log; it is shown
-   once. Put it on the box in `~/.openclaw/gmail-send/.triage-token` (chmod 600). Never paste it
-   into chat.
+4. **Make the token on the box and register only its hash.** The token never passes through the
+   editor, a browser or chat. On the box, in `~/.openclaw/gmail-send`:
+   ```
+   (umask 077; openssl rand -hex 32 | tr -d '[:space:]' > .triage-token)
+   sha256sum .triage-token
+   ```
+   Put the 64-hex hash (not the token) in Script property `GMAIL_TRIAGE_PENDING_TOKEN_HASH` and run
+   `registerTriageTokenHash()`. It registers the token as `openclaw-triage` [read, triage] and
+   deletes the pending property. (`mintTriageToken()` still exists, but it prints the token in the
+   log, so it is the fallback.)
 5. **Set up approvals.** In Discord:
    - Create a private approvals channel, for example **#inbox-approvals**, that Catalina, Jason
      and SamBot can see.
@@ -239,9 +246,10 @@ The consent screen names the project, so check it is **gmail-triage**.
    - In Script properties, set `GMAIL_TRIAGE_DISCORD_CHANNEL_ID`,
      `GMAIL_TRIAGE_DISCORD_CARD_AUTHOR_ID`, `GMAIL_TRIAGE_CATALINA_DISCORD_ID` and
      `GMAIL_TRIAGE_DISCORD_BOT_TOKEN`.
-   - **Which bot token goes there is Jason's call.** The safest option is a dedicated Discord bot
-     whose only permission is Read Message History in that one channel. SamBot's token also
-     works, but it puts a second copy of a broad credential in the script.
+   - **Bot token: SamBot's (Jason's decision, 2026-12-18).** A dedicated read-only bot would be
+     narrower; SamBot's means a second copy of that credential lives in this script's properties.
+     If SamBot's token is ever rotated, update `GMAIL_TRIAGE_DISCORD_BOT_TOKEN` too, or approvals
+     stop being readable (trash then simply waits; nothing is applied without an approval).
 6. **Deploy.** Deploy > New deployment > Web app > Execute as: Me, Who has access: Anyone. Copy
    the `/exec` URL.
 7. **Install on the box** (code from this repo's branch, as for gmail-send). Add to

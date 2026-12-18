@@ -41,6 +41,29 @@ function mintTriageToken() {
   Logger.log('  ' + secret);
 }
 
+/**
+ * Register a token made on the box, so the token itself never passes through
+ * this editor, a browser or chat. On the box:
+ *   (umask 077; openssl rand -hex 32 | tr -d '[:space:]' > .triage-token)
+ *   sha256sum .triage-token
+ * (see docs/INBOX-TRIAGE.md). Put the 64-hex SHA-256 of
+ * the token in Script property GMAIL_TRIAGE_PENDING_TOKEN_HASH, then Run this.
+ * The hash is not a secret: it cannot be turned back into the token.
+ */
+function registerTriageTokenHash() {
+  var LABEL = 'openclaw-triage'; // <-- edit, then Run
+  var p = PropertiesService.getScriptProperties();
+  var hash = String(p.getProperty('GMAIL_TRIAGE_PENDING_TOKEN_HASH') || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error('Set Script property GMAIL_TRIAGE_PENDING_TOKEN_HASH to the 64-hex SHA-256 of the token first. Nothing changed.');
+  var tokens = triageLoadTokens_();
+  for (var h in tokens) if (tokens[h].label === LABEL && !tokens[h].revoked) throw new Error('A live token is already labelled "' + LABEL + '". Revoke it first. Nothing changed.');
+  if (Object.prototype.hasOwnProperty.call(tokens, hash)) throw new Error('That token was registered before (it may be revoked). Make a new one. Nothing changed.');
+  tokens[hash] = { label: LABEL, caps: triageCapabilities_(), created: new Date().toISOString(), madeOn: 'box' };
+  triageSaveTokens_(tokens);
+  p.deleteProperty('GMAIL_TRIAGE_PENDING_TOKEN_HASH');
+  Logger.log('Registered "' + LABEL + '" [read, triage] from its hash ' + hash.slice(0, 12) + '... The token itself never left the box.');
+}
+
 /** Mint a token that can only list labels and search. */
 function mintTriageReadOnlyToken() {
   var LABEL = 'triage-read-only'; // <-- edit, then Run
