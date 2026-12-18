@@ -57,6 +57,8 @@ export class FakeGmail {
   /** Runs right after a change lands and before the script rereads: a person acting in the gap. */
   afterChange: ((id: string) => void) | null = null;
   lastList: Record<string, unknown> | null = null;
+  /** How body data comes back: Apps Script's advanced service gives signed byte arrays; REST gives base64url. */
+  bodyEncoding: 'bytes' | 'base64url' | 'base64url-unpadded' = 'bytes';
 
   add(threadId: string, labels: string[], from: string, subject: string, snippet = 'hello', date = Date.UTC(2026, 11, 1), extra: { headers?: Record<string, string>; body?: string; bodyType?: string; attachments?: string[] } = {}): string {
     const id = 'm' + (this.seq++).toString(16).padStart(15, '0');
@@ -80,6 +82,12 @@ export class FakeGmail {
   private notFound(): never {
     throw new Error('API call to gmail.users.messages.get failed with error: Requested entity was not found. (404)');
   }
+  private encodeBody(text: string): unknown {
+    const buf = Buffer.from(text, 'utf8');
+    if (this.bodyEncoding === 'bytes') return Array.from(buf).map((b) => (b > 127 ? b - 256 : b));
+    const b64 = buf.toString('base64url');
+    return this.bodyEncoding === 'base64url-unpadded' ? b64.replace(/=+$/, '') : b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+  }
   private resource(m: FakeMsg, full = false) {
     const headers = [{ name: 'From', value: m.from }, { name: 'Subject', value: m.subject }, { name: 'Date', value: new Date(m.date).toUTCString() }];
     if (full) for (const [name, value] of Object.entries(m.headers)) headers.push({ name, value });
@@ -87,7 +95,7 @@ export class FakeGmail {
     if (full) {
       payload.mimeType = 'multipart/mixed';
       payload.parts = [
-        { mimeType: m.bodyType, filename: '', body: { data: Buffer.from(m.body, 'utf8').toString('base64url') } },
+        { mimeType: m.bodyType, filename: '', body: { data: this.encodeBody(m.body) } },
         ...m.attachments.map((f, i) => ({ mimeType: 'application/pdf', filename: f, body: { attachmentId: 'att-' + i } })),
       ];
     }
@@ -286,7 +294,11 @@ export function makeTriage(g: FakeGmail, d: FakeDiscord, props: Record<string, s
       getUuid: () => `${(uuid++).toString(16).padStart(8, '0')}-2222-3333-4444-555555555555`,
       computeDigest: (_a: string, v: unknown) => Array.from(createHash('sha256').update(toBuf(v)).digest()),
       computeHmacSha256Signature: (v: string, k: string) => Array.from(createHmac('sha256', k).update(v).digest()),
-      base64DecodeWebSafe: (s: string) => Array.from(Buffer.from(s, 'base64url')).map((b) => (b > 127 ? b - 256 : b)),
+      // Strict like the real one: a string only, padded to a multiple of 4.
+      base64DecodeWebSafe: (s: unknown) => {
+        if (typeof s !== 'string' || s.length % 4 !== 0) throw new Error('Could not decode string.');
+        return Array.from(Buffer.from(s, 'base64url')).map((b) => (b > 127 ? b - 256 : b));
+      },
       newBlob: (bytes: number[]) => ({ getDataAsString: () => Buffer.from(bytes.map((b) => b & 0xff)).toString('utf8') }),
       DigestAlgorithm: { SHA_256: 'SHA_256' },
       Charset: { UTF_8: 'utf8' },

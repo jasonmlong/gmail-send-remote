@@ -608,6 +608,19 @@ describe('trash eligibility fails closed', () => {
     expect(r[att]).toEqual(['has-attachment']);
   });
 
+  it('reads bodies however Gmail encodes them: byte arrays (Apps Script), base64url padded or not', () => {
+    for (const enc of ['bytes', 'base64url', 'base64url-unpadded'] as const) {
+      g.bodyEncoding = enc;
+      const plain = g.add('t-e1-' + enc, ['INBOX', 'CATEGORY_PROMOTIONS'], 'news@shop.example', 'Sale', 'hi', undefined, { body: 'Big sale this weekend — 20% off café gear.' });
+      const html = g.add('t-e2-' + enc, ['INBOX', 'CATEGORY_PROMOTIONS'], 'news@shop.example', 'Sale', 'hi', undefined, { bodyType: 'text/html', body: '<p>Big sale</p>' });
+      const owed = g.add('t-e3-' + enc, ['INBOX', 'CATEGORY_PROMOTIONS'], 'news@shop.example', 'Note', 'hi', undefined, { body: 'The amount due on your account is below.' });
+      const res = preview([plain, html, owed].map((messageId) => ({ messageId, action: 'trash' }))).result.results;
+      expect(res[0], enc).toMatchObject({ status: 'will_change' });
+      expect(res[1], enc).toMatchObject({ status: 'will_change' });
+      expect(res[2].protectedReasons, enc).toEqual(['financial']);
+    }
+  });
+
   it('ordinary mail that is not bulk or automated is not trashable; list mail in Primary is', () => {
     const person = g.add('t-p1', ['INBOX'], 'Old Friend <friend@mail.example>', 'hey', 'long time');
     const list = g.add('t-p2', ['INBOX'], 'Weekly <weekly@news.example>', 'This week', 'x', undefined, { headers: { 'List-Unsubscribe': '<mailto:u@news.example>' } });

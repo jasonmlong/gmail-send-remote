@@ -249,6 +249,19 @@ function triageProtection_() {
   return p;
 }
 
+/**
+ * Body part data as text. The advanced Gmail service returns bytes fields as a
+ * byte array; the REST API returns base64url, sometimes without padding. Both
+ * are accepted; anything else throws, and the caller treats it as unreadable.
+ */
+function triageDecodeBody_(data) {
+  if (Array.isArray(data)) return Utilities.newBlob(data).getDataAsString();
+  if (typeof data !== 'string') throw new Error('Unexpected body data');
+  var s = data.replace(/\s+/g, '');
+  while (s.length % 4) s += '=';
+  return Utilities.newBlob(Utilities.base64DecodeWebSafe(s)).getDataAsString();
+}
+
 /** Text of a message's body parts and its attachment names, read from the full message. */
 function triageContent_(messageId) {
   var full = Gmail.Users.Messages.get('me', messageId, { format: 'full' });
@@ -265,7 +278,7 @@ function triageContent_(messageId) {
     if (part.body && part.body.data && (mt === 'text/plain' || mt === 'text/html')) {
       var text = '';
       try {
-        text = Utilities.newBlob(Utilities.base64DecodeWebSafe(part.body.data)).getDataAsString();
+        text = triageDecodeBody_(part.body.data);
       } catch (e) {
         unreadable = true;
         text = '';
