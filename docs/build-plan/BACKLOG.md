@@ -199,6 +199,6 @@ Sam (agent `main`) triages jason@tangentsolutions.net: labels, read state, archi
 - [x] T14.4 MCP server `gmail-triage`: 14 tools, Sam-only caller check, host write switch, approval card posting, plans/receipts/audit log without email content
 - [x] T14.5 Synthetic tests for every scenario in the brief (85 new; 283 total)
 - [x] T14.9 Review: Codex round 1 (7 high, 2 medium) and Gemini end pass (5 high, 8 medium, 3 low), all fixed with regression tests; round-2 fixes not re-reviewed (two-round cap)
-- [x] T14.6 Apps Script project created, consented, token registered from its box-side hash, Discord ids set, deployed (2026-12-18, version 2). Open: Jason pastes SamBot's token into `GMAIL_TRIAGE_DISCORD_BOT_TOKEN`
+- [x] T14.6 Apps Script project created, consented, token registered from its box-side hash, Discord ids set, deployed (2026-12-18, version 2). SamBot's token set; signing key rotated after it was exposed in a session
 - [x] T14.7 Box install, `register.sh` and dry-run checks against the real mailbox (2026-12-18). The first dry run found body data arrives as a byte array (fixed in 979e7c1)
 - [ ] T14.8 Inbox triage skill for Sam (Jason approves separately in OpenClaw)
