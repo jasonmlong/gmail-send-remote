@@ -21,6 +21,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "cli": "node node_modules/tsx/dist/cli.mjs src/cli/index.ts",
     "mcp": "node node_modules/tsx/dist/cli.mjs src/mcp/server.ts",
+    "mcp:triage": "node node_modules/tsx/dist/cli.mjs src/mcp/triage-server.ts",
     "sim:demo": "node node_modules/tsx/dist/cli.mjs src/cli/index.ts sim demo",
     "$scripts_note": "Invoked through node rather than npx on purpose: the npx shim truncates a multiline argument at its first newline on Windows, which silently cut email bodies down to the greeting."
   },

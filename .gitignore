@@ -18,3 +18,6 @@ config/signatures.json
 # log. Useful locally, not for a public repo.
 .atlassian-sync.json
 .atlassian-sync/
+
+# gmail-triage credential (separate from the drafting token)
+.triage-token
